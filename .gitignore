@@ -1,0 +1,8 @@
+# Internal project notes — do NOT commit to GitHub or include in Agensi zip
+PROJECT_NOTES.md
+*NOTES*
+*TODO.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

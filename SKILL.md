@@ -24,15 +24,19 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 - Do NOT start unbounded watchers, dev servers, or test loops unless explicitly asked.
 - Do NOT let log files grow without rotation/truncation.
 - Keep work in ONE working directory. Avoid full project copies.
+- **After each significant write (install, build, generate, log flush): call `node scripts/guard.mjs record <bytes> <label>`**
 
 ### After the task completes (or before handing control back to user):
 1. Run: `node scripts/guard.mjs post`
-2. If exit code === 1 (growth ≥ 500 MB or large log files found): REPORT to user:
+2. After `post`, record each significant write:
+   - `node scripts/guard.mjs record <bytes> <label>` (e.g., after npm install, build output, dataset generation, log flush)
+3. If exit code === 1 (growth ≥ 500 MB or large log files found): REPORT to user:
    - `⚠️ Write spike detected: X MB written this session.`
    - List large log/data files found.
    - Suggest cleanup.
-3. Run: `node scripts/guard.mjs check`
 4. If exit code === 2: WARN `SSD now critically low after this task.`
+5. Run: `node scripts/guard.mjs check`
+6. If exit code === 2: WARN `SSD now critically low after this task.`
 
 ### Heavy operations requiring explicit user confirmation BEFORE starting:
 - Installing large dependency trees (`npm install`, `pip install`, `cargo build`, etc.)
@@ -47,13 +51,33 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 | Command | When | Exit codes |
 |---------|------|------------|
 | `node scripts/guard.mjs pre` | Before heavy-write task | 0=ok, 1=warn, 2=block |
-| `node scripts/guard.mjs post` | After heavy-write task | 0=ok, 1=warn (spike/large files) |
+| `node scripts/guard.mjs post` | After heavy-write task | 0=ok, 1=warn (spike/large files), 2=block (budget/disk) |
 | `node scripts/guard.mjs check` | Quick gate anytime | 0=ok, 1=warn, 2=block |
 | `node scripts/guard.mjs scan` | One-off inspection | 0=ok |
+| `node scripts/guard.mjs record <bytes> <label>` | After each significant write | 0=ok, 2=budget exceeded |
+
+### Write Budget (Layer 2)
+
+Each session tracks cumulative write volume against a per-task-type budget:
+
+| Task type | Default budget | Override flag |
+|-----------|---------------|---------------|
+| build | 500 MB | `--task build` |
+| install | 300 MB | `--task install` |
+| log | 200 MB | `--task log` |
+| data | 1000 MB | `--task data` |
+| test | 300 MB | `--task test` |
+| default | 500 MB | `--task default` |
+
+- **Record writes**: after each significant write, run `node scripts/guard.mjs record <bytes> <label>`
+- **Budget check**: `post` automatically includes budget status; if exceeded → exit 2
+- **State file**: `ssd-guard-budget-<hash>.json` in tmpdir, one per (ROOT + task type) pair
+- **Budget resets** when tmpdir is cleared or when task type changes
 
 ## CONFIGURATION (agent may pass flags)
 
 - `--dir <path>` — working directory (default: cwd)
+- `--task <name>` — task type for write budget tracking (default: auto-inferred, fallback `default`)
 - `--warnGB <n>` — warn threshold GB (default 20)
 - `--stopGB <n>` — stop threshold GB (default 15)
 - `--bigFileMB <n>` — flag individual log/data files ≥ MB (default 100)
@@ -66,6 +90,7 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 ```
 ## SSD Wear Guard Report
 - Session growth: X MB
+- Write budget (task: <type>): used Y MB / Z MB  [OK | EXCEEDED]
 - Large files flagged: [list]
 - Disk free: Y GB (status: ok/warn/stop)
 - Active processes to stop: [list]
@@ -74,4 +99,4 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 
 ## Agent compliance note
 
-This skill is not advisory. The agent MUST execute `guard.mjs pre/post/check` automatically around every heavy-write task. Failure to do so violates the skill contract.
+This skill is not advisory. The agent MUST execute `guard.mjs pre/post/check` automatically around every heavy-write task, and MUST call `guard.mjs record <bytes> <label>` after each significant write (install, build output, dataset generation, log flush). Failure to do so violates the skill contract.

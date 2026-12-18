@@ -5,7 +5,7 @@
 
 import {
   readdirSync, statSync, statfsSync,
-  writeFileSync, readFileSync, existsSync,
+  writeFileSync, readFileSync, existsSync, mkdirSync,
 } from "node:fs";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
@@ -31,6 +31,18 @@ const SKIP = new Set(cfg.skip.split(",").map(s => s.trim()).filter(Boolean));
 const LOG_EXT = /\.(log|out|nohup|dump|trace|err)$/i;
 const LOG_DIR = /(^|[\\/])logs?([\\/]|$)/i;
 
+// ---------- write budget (Layer 2) ----------
+// Default per-task-type write budget in MB. If a task type exceeds its budget
+// the exit code escalates to 2 (BLOCK), not just 1 (warn).
+const BUDGET_DEFAULTS = {
+  build: 500,
+  install: 300,
+  log: 200,
+  data: 1000,
+  test: 300,
+  default: 500,
+};
+
 function parseFlags(argv) {
   const f = {};
   for (let i = 1; i < argv.length; i++) {
@@ -49,9 +61,63 @@ function numFlags(f) {
     if (f[k] !== undefined) out[k] = Number(f[k]);
   if (f.skip !== undefined) out.skip = String(f.skip);
   if (f.dir !== undefined) out.dir = String(f.dir);
+  if (f.task !== undefined) out.task = String(f.task);
   return out;
 }
 const ROOT = flags.dir ? String(flags.dir) : process.cwd();
+
+// ---------- write budget (Layer 2) ----------
+// Task type: via --task flag, or inferred from markers in ROOT.
+function taskType() {
+  if (flags.task) return String(flags.task);
+  for (const marker of ["dist", "build", "node_modules"])
+    if (existsSync(join(ROOT, marker))) return "build";
+  return "default";
+}
+function budgetMBFor(task) {
+  return BUDGET_DEFAULTS[task] ?? BUDGET_DEFAULTS.default;
+}
+function budgetPath() {
+  const h = createHash("sha1").update(ROOT + "::" + taskType()).digest("hex").slice(0, 8);
+  return join(tmpdir(), `ssd-guard-budget-${h}.json`);
+}
+function loadBudgetState() {
+  try {
+    return JSON.parse(readFileSync(budgetPath(), "utf8"));
+  } catch {
+    return { taskType: taskType(), writes: [] };
+  }
+}
+function saveBudgetState(st) {
+  writeFileSync(budgetPath(), JSON.stringify(st, null, 2));
+}
+// Record a write event. Call after each significant write:
+//   `node guard.mjs record <bytes> <label>`
+function recordWrite(bytes, label) {
+  const st = loadBudgetState();
+  st.writes.push({ bytes, label, at: new Date().toISOString() });
+  if (st.writes.length > 200) st.writes.splice(0, st.writes.length - 200);
+  saveBudgetState(st);
+  const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
+  const budget = budgetMBFor(st.taskType || taskType());
+  if (used > budget)
+    console.log(`BUDGET EXCEEDED: ${used.toFixed(1)} MB / ${budget} MB (${st.taskType})`);
+  return st;
+}
+// Check budget without recording. Returns { taskType, usedMB, budgetMB, over, writes }
+function checkBudget() {
+  const st = loadBudgetState();
+  const task = st.taskType || taskType();
+  const budget = budgetMBFor(task);
+  const usedMB = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
+  return {
+    taskType: task,
+    usedMB: +usedMB.toFixed(2),
+    budgetMB: budget,
+    over: usedMB > budget,
+    writes: st.writes,
+  };
+}
 
 // ---------- disk ----------
 function disk() {
@@ -150,13 +216,22 @@ function doPost() {
   try { base = JSON.parse(readFileSync(basePath(), "utf8")); } catch {}
   const growth = base ? w.total - base.total : 0;
   const suspicious = growth >= Number(cfg.suspiciousMB) * 1e6;
+  const budget = checkBudget();
   console.log(diskLine());
   console.log(`now: ${w.count} files, ${fmt(w.total)} total`);
   if (base) console.log(`growth this session: ${fmt(growth)} (baseline ${fmt(base.total)})`);
   if (suspicious) console.log("WARNING: large write spike - review before continuing.");
-  for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
+  // Budget report (Layer 2)
+  if (budget.writes.length > 0) {
+    console.log(`write budget (${budget.taskType}): ${budget.usedMB} MB / ${budget.budgetMB} MB`);
+    for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
+    if (budget.over) console.log("BUDGET EXCEEDED: stop and report to user before continuing.");
+  } else {
+    for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
+  }
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
-  process.exitCode = suspicious || d.status === "stop" ? 1 : 0;
+  process.exitCode = (suspicious || budget.over || d.status === "stop") ? 1 : 0;
+  if (budget.over || d.status === "stop") process.exitCode = 2;
 }
 
 function doScan() {
@@ -170,12 +245,27 @@ function doScan() {
   }
 }
 
+function doRecord() {
+  // Usage: node guard.mjs record <bytes> <label>
+  const bytes = Number(argv[1] || 0);
+  const label = argv[2] || "unlabeled";
+  const st = recordWrite(bytes, label);
+  const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
+  const budget = budgetMBFor(st.taskType || taskType());
+  console.log(`recorded: ${fmt(bytes)} (${label})  session total ${used.toFixed(1)} / ${budget} MB`);
+  if (used > budget) {
+    console.log("BUDGET EXCEEDED.");
+    process.exitCode = 2;
+  }
+}
+
 switch (cmd) {
   case "pre": doPre(); break;
   case "post": doPost(); break;
+  case "record": doRecord(); break;
   case "scan": doScan(); break;
   case "check": case "default": doCheck(); break;
   default:
-    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|scan> [--dir <path>] [--warnGB 20] [--stopGB 15]`);
+    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|scan> [--dir <path>] [--task build|install|log|data|test] [--warnGB 20] [--stopGB 15]`);
     process.exitCode = 1;
 }

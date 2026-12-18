@@ -1,96 +1,118 @@
 # SSD Wear Guard
 
-Guardrail untuk agen AI yang **meminimalisir risiko degradasi/kerusakan SSD** akibat penulisan data tak terkontrol — log runaway, cache menumpuk, build berulang, copy proyek besar, dan proses background yang tidak dihentikan.
+Guardrails for AI agents that **minimize risk of SSD wear/degradation** from uncontrolled writes — runaway logs, accumulating caches, repeated builds, large project copies, and background processes that never stop.
 
-Skill ini bersifat **auto-enforced**: agen yang sudah menginstall skill ini akan otomatis menjalankan pemeriksaan dan pelaporan tanpa perlu disuruh manual oleh user.
+This skill is **auto-enforced**: an agent that has installed this skill will automatically run checks and reporting without needing manual prompting from the user.
 
-## Struktur
+## Structure
 
 ```
 ssd-wear-guard/
-├── SKILL.md              # Aturan utama + wajib (agent policy)
-├── checklist.md          # Checklist before/during/after yang bisa dicentang
+├── SKILL.md              # Main rules + mandatory (agent policy)
+├── checklist.md          # Before/during/after checklist
 ├── scripts/
-│   └── guard.mjs         # Tool deteksi & batasi tulisan ke SSD
-└── README.md             # File ini
+│   └── guard.mjs         # Tool to detect & limit writes to SSD
+└── README.md             # This file
 ```
 
-## Cara install
+## Installation
 
-Skill tinggal dipindah/di-copy ke lokasi skill agenmu, contoh:
+Copy/move the skill to your agent's skill location, for example:
 
-| Agen | Lokasi install |
-|------|---------------|
+| Agent | Install Location |
+|-------|------------------|
 | OpenCode | `~/.opencode/skills/ssd-wear-guard/` |
-| Cursor | `.cursor/rules/ssd-wear-guard.mdc` (isi `SKILL.md`) |
+| Cursor | `.cursor/rules/ssd-wear-guard.mdc` (contents of `SKILL.md`) |
 | Cline | `.cline/skills/ssd-wear-guard/` |
 | Windsurf | `.windsurf/skills/ssd-wear-guard/` |
 
-Untuk agen custom: inject isi `SKILL.md` ke system prompt, dan register path `scripts/guard.mjs` agar bisa dipanggil.
+For custom agents: inject the contents of `SKILL.md` into the system prompt, and register the path to `scripts/guard.mjs` so it can be called.
 
-Prasyarat:
-- Node.js (18.17+, tidak ada dependency eksternal)
-- Working directory yang mau dijaga bisa di-scan
+Prerequisites:
+- Node.js (18.17+, no external dependencies)
+- Working directory to protect must be scannable
 
-## Cara pakai (user: plug-and-play)
+## Usage (user: plug-and-play)
 
-User tidak perlu mengetik perintah. Agennya yang paham dan menjalankan:
+User does not need to type commands. The agent understands and runs:
 
 ```text
-Sebelum task berat:
+Before heavy task:
 node "C:/Users/ASUS/.opencode/skills/ssd-wear-guard/scripts/guard.mjs" pre
 
-Setelah task:
+After task:
 node "C:/Users/ASUS/.opencode/skills/ssd-wear-guard/scripts/guard.mjs" post
 ```
 
-Jika agen mengikuti `SKILL.md`, dua perintah di atas **otomatis dijalankan** oleh agen setiap ada operasi write berat.
+If the agent follows `SKILL.md`, the two commands above are **automatically executed** by the agent on every heavy-write operation.
 
-## Perintah `guard.mjs`
+## `guard.mjs` Commands
 
-| Perintah | Fungsi |
-|----------|--------|
-| `pre` | Cek ruang disk + simpan baseline ukuran folder kerja. Blokir (exit 2) jika ruang < 15%. |
-| `post` | Bandingkan baseline, flag growth ≥ 500 MB, flag file log/data ≥ 100 MB. |
-| `check` | Gerbang cepat: hanya cek ruang disk vs threshold. |
-| `scan` | Sekali jalan: daftar file terbesar + file log/data besar di folder kerja. |
+| Command | Function |
+|---------|----------|
+| `pre` | Check disk space + save baseline of working directory size. Block (exit 2) if free space < 15%. |
+| `post` | Compare baseline, flag growth ≥ 500 MB, flag log/data files ≥ 100 MB, report write budget. Exit 2 if budget exceeded or free space < 15%. |
+| `check` | Quick gate: only check disk space vs thresholds. |
+| `scan` | One-off: list largest files + large log/data files in working directory. |
+| `record <bytes> <label>` | (Layer 2) Record write event to session log. Use after each significant write (install, build, generate dataset). Exit 2 if task-type budget exceeded. |
 
-Exit code:
-- `0` — aman
-- `1` — peringatan (growth besar / ada file log besar / ruang di bawah 20%)
-- `2` — blokir (ruang di bawah 15%)
+Exit codes:
+- `0` — OK
+- `1` — Warning (large growth / large log files / free space below 20%)
+- `2` — Block (free space below 15% OR write budget exceeded)
 
-## Flag opsional
+## Write Budget (Layer 2)
+
+This skill tracks cumulative write volume per session against a per-task-type budget:
+
+| Task type | Default budget |
+|-----------|----------------|
+| build | 500 MB |
+| install | 300 MB |
+| log | 200 MB |
+| data | 1000 MB |
+| test | 300 MB |
+| default | 500 MB |
+
+- Set task type: flag `--task <name>` (build|install|log|data|test|default).
+  If not set, auto-inferred from folder markers (`dist`/`build`/`node_modules` → build).
+- After each significant write, the agent **MUST** call:
+  `node guard.mjs record <bytes> <label>`
+- `post` automatically shows budget status. If exceeded → exit 2, agent stops and reports.
+- State stored in tmpdir as `ssd-guard-budget-<hash>.json` (reset when tmpdir is cleared).
+
+## Optional Flags
 
 ```
---dir <path>        folder kerja (default: cwd)
---warnGB <n>        ambang peringatan (default 20)
---stopGB <n>        ambang blokir (default 15)
---bigFileMB <n>     ambang file log/data besar (default 100)
---suspiciousMB <n>  ambang growth sesi (default 500)
---maxFiles <n>      batas scan (default 200000)
---skip "a,b,c"      folder yang di-skip (default: node_modules,.git,dist,build,.next,__pycache__,.venv,.cache)
+--dir <path>        working directory (default: cwd)
+--warnGB <n>        warn threshold GB (default 20)
+--stopGB <n>        stop threshold GB (default 15)
+--bigFileMB <n>     flag individual log/data files ≥ MB (default 100)
+--suspiciousMB <n>  flag session growth ≥ MB (default 500)
+--maxFiles <n>      scan cap (default 200000)
+--skip "a,b,c"      dirs to skip (default: node_modules,.git,dist,build,.next,__pycache__,.venv,.cache)
+--task <name>       task type for budget (default: auto from folder: build|install|log|data|test|default)
 ```
 
-Contoh:
+Examples:
 
 ```bash
 node guard.mjs pre --dir "C:\Projects\app" --stopGB 10
 node guard.mjs post --suspiciousMB 1000
 ```
 
-## Yang skill ini tangani (case asal)
+## Risks Handled
 
-| Risiko | Cara ditangani |
-|--------|----------------|
-| Log runaway (infinite loop) | Deteksi file `.log`/`.out` besar + flag growth sesi |
-| Cache/build menumpuk | Threshold ruang disk + baseline comparison |
-| Operasi berat saat SSD hampir penuh | Gerbang `check`/`pre` blokir di < 15% |
-| Proses background tak berhenti | Aturan skill: timeout, stop watcher/server, cleanup |
-| Copy proyek berulang | Aturan: satu folder kerja, hindari duplikasi besar |
+| Risk | How it's handled |
+|------|------------------|
+| Log runaway (infinite loop) | Detect large `.log`/`.out` files + flag session growth |
+| Cache/build accumulation | Disk space threshold + baseline comparison |
+| Heavy ops when SSD nearly full | `check`/`pre` gate blocks at < 15% |
+| Unbounded background processes | Skill rules: timeout, stop watcher/server, cleanup |
+| Repeated project copies | Rule: single working directory, avoid large duplication |
 
-## Batasan
+## Limitations
 
-- Skill ini **meminimalisir risiko**, bukan menjamin SSD tidak aus. Ia tidak menggantikan batas fisik endurance (TBW).
-- Deteksi berbasis ukuran file & ruang disk, bukan pembacaan S.M.A.R.T. langsung. Untuk S.M.A.R.T., tetap pakai CrystalDiskInfo (Windows) atau smartctl (Linux/macOS).
-- Skill tidak bisa menghentikan proses di luar kendali agen.
+- This skill **minimizes risk**, does not guarantee SSD won't wear out. It does not replace physical endurance limits (TBW).
+- Detection is based on file sizes & disk space, not direct S.M.A.R.T. reading. For S.M.A.R.T., still use CrystalDiskInfo (Windows) or smartctl (Linux/macOS).
+- Skill cannot stop processes outside the agent's control.

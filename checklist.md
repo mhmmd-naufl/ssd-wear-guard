@@ -19,6 +19,7 @@ Use this checklist when an AI agent is about to do file-writing work, builds, te
 - [ ] No repeated dependency installs without need.
 - [ ] Long-running commands have timeouts.
 - [ ] Unexpected large output is stopped and summarized.
+- [ ] After each significant write (install, build output, dataset generation, log flush): call `node guard.mjs record <bytes> <label>`
 
 ## After the task
 
