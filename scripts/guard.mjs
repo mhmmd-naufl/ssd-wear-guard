@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ssd-wear-guard
 // Pre/post write guard for AI agent tasks.
-// No external dependencies. Node 18.17+.
-
+ // No external dependencies. Node 18.17+.
+ 
 import {
   readdirSync, statSync, statfsSync,
   writeFileSync, readFileSync, existsSync, mkdirSync,
@@ -10,12 +10,12 @@ import {
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
-
+ 
 // ---------- argv ----------
 const argv = process.argv.slice(2);
 const cmd = argv[0] || "check";
 const flags = parseFlags(argv);
-
+ 
 // defaults
 const DEFAULTS = {
   warnGB: 20,          // warn below
@@ -26,11 +26,11 @@ const DEFAULTS = {
   skip: "node_modules,.git,dist,build,.next,__pycache__,.venv,.cache",
 };
 const cfg = { ...DEFAULTS, ...numFlags(flags) };
-
+ 
 const SKIP = new Set(cfg.skip.split(",").map(s => s.trim()).filter(Boolean));
 const LOG_EXT = /\.(log|out|nohup|dump|trace|err)$/i;
 const LOG_DIR = /(^|[\\/])logs?([\\/]|$)/i;
-
+ 
 // ---------- write budget (Layer 2) ----------
 // Default per-task-type write budget in MB. If a task type exceeds its budget
 // the exit code escalates to 2 (BLOCK), not just 1 (warn).
@@ -42,7 +42,7 @@ const BUDGET_DEFAULTS = {
   test: 300,
   default: 500,
 };
-
+ 
 function parseFlags(argv) {
   const f = {};
   for (let i = 1; i < argv.length; i++) {
@@ -55,6 +55,7 @@ function parseFlags(argv) {
   }
   return f;
 }
+ 
 function numFlags(f) {
   const out = {};
   for (const k of ["warnGB", "stopGB", "bigFileMB", "suspiciousMB", "maxFiles", "budgetMB"])
@@ -65,7 +66,7 @@ function numFlags(f) {
   return out;
 }
 const ROOT = flags.dir ? String(flags.dir) : process.cwd();
-
+ 
 // ---------- write budget (Layer 2) ----------
 // Task type: via --task flag, or inferred from markers in ROOT.
 function taskType() {
@@ -74,15 +75,17 @@ function taskType() {
     if (existsSync(join(ROOT, marker))) return "build";
   return "default";
 }
-// Budget for task: override via --budgetMB, else default per task type.
+ 
 function budgetFor(task) {
   if (cfg.budgetMB !== undefined) return cfg.budgetMB;
   return BUDGET_DEFAULTS[task] ?? BUDGET_DEFAULTS.default;
 }
+ 
 function budgetPath(task) {
   const h = createHash("sha1").update(ROOT + "::" + task).digest("hex").slice(0, 8);
   return join(tmpdir(), `ssd-guard-budget-${h}.json`);
 }
+ 
 function loadBudgetState(task) {
   try {
     return JSON.parse(readFileSync(budgetPath(task), "utf8"));
@@ -90,14 +93,16 @@ function loadBudgetState(task) {
     return { task: task || taskType(), budgetMB: null, writes: [], startedAt: null };
   }
 }
+ 
 function saveBudgetState(st) {
   const task = st.task || taskType();
   st.task = task;
   if (!st.startedAt) st.startedAt = new Date().toISOString();
   writeFileSync(budgetPath(task), JSON.stringify(st, null, 2));
 }
+ 
 // Record a write event. Call after each significant write:
-//   `node guard.mjs record <bytes> <label>`
+  //   `node guard.mjs record <bytes> <label>`
 function recordWrite(bytes, label) {
   const task = taskType();
   const st = loadBudgetState(task);
@@ -112,6 +117,7 @@ function recordWrite(bytes, label) {
     console.log(`BUDGET EXCEEDED: ${used.toFixed(1)} MB / ${budget} MB (${task})`);
   return st;
 }
+ 
 // Check budget without recording. Returns { task, usedMB, budgetMB, over, writes, startedAt }
 function checkBudget() {
   const task = taskType();
@@ -127,19 +133,19 @@ function checkBudget() {
     startedAt: st.startedAt || null,
   };
 }
+ 
 // Reset budget state for the given task (all tasks if none).
 function resetBudget() {
   const task = taskType();
   const p = budgetPath(task);
   if (existsSync(p)) {
-    // Use unlink via writeFileSync with empty state instead of importing unlinkSync
     writeFileSync(p, JSON.stringify({ task, budgetMB: null, writes: [], startedAt: null, at: new Date().toISOString() }, null, 2));
     console.log(`budget reset for task "${task}" in ${ROOT}`);
   } else {
     console.log(`no budget state found for task "${task}" in ${ROOT} (nothing to reset)`);
   }
 }
-
+ 
 // ---------- disk ----------
 function disk() {
   const st = statfsSync(ROOT);
@@ -148,6 +154,7 @@ function disk() {
   const status = freeGB < cfg.stopGB ? "stop" : freeGB < cfg.warnGB ? "warn" : "ok";
   return { freeGB: +freeGB.toFixed(2), totalGB: +totalGB.toFixed(2), status };
 }
+ 
 function diskLine() {
   const d = disk();
   const msg = d.status === "stop"
@@ -157,7 +164,7 @@ function diskLine() {
       : "ok";
   return `disk: free ${d.freeGB} GB / ${d.totalGB} GB  [${d.status}] ${msg}`;
 }
-
+ 
 // ---------- walk ----------
 function walk(root) {
   let total = 0, count = 0, truncated = false;
@@ -177,7 +184,6 @@ function walk(root) {
       if (e.isSymbolicLink()) continue;
       const p = join(dir, e.name);
       if (e.isDirectory()) {
-        if (SKIP.has(e.name)) continue;
         if (depth < 40) rec(p, depth + 1);
       } else if (e.isFile()) {
         if (count >= cap) { truncated = true; return; }
@@ -194,18 +200,14 @@ function walk(root) {
   rec(root, 0);
   return { total, count, truncated, top, big };
 }
-
+ 
 // ---------- baseline ----------
 function basePath() {
   const h = createHash("sha1").update(ROOT).digest("hex").slice(0, 8);
   return join(tmpdir(), `ssd-guard-${h}.json`);
 }
-
+ 
 // ---------- process sentinel (Layer 3) ----------
-// Tracks long-running processes the agent has started (dev servers, watchers,
-// test loops, background builds). No auto-kill — the skill is guardrails, not
-// a process manager. Agent MUST call `close` for each tracked process before
-// handoff; `post`/`report` flag anything still open (exit 1).
 function procPath() {
   const h = createHash("sha1").update(ROOT).digest("hex").slice(0, 8);
   return join(tmpdir(), `ssd-guard-procs-${h}.json`);
@@ -220,16 +222,12 @@ function loadProcState() {
 function saveProcState(st) {
   writeFileSync(procPath(), JSON.stringify(st, null, 2));
 }
-// Track a newly started long-running process.
-//   `node guard.mjs track <id> <label>`  (id: arbitrary token, e.g. "dev-server-1")
 function trackProc(id, label) {
   const st = loadProcState();
   st.open.push({ id, label: label || id, at: new Date().toISOString() });
   saveProcState(st);
   return st;
 }
-// Mark a process as closed.
-//   `node guard.mjs close <id>`
 function closeProc(id) {
   const st = loadProcState();
   const before = st.open.length;
@@ -237,12 +235,11 @@ function closeProc(id) {
   saveProcState(st);
   return { closed: before - st.open.length, remaining: st.open };
 }
-// List open tracked processes.
 function listProcs() {
   const st = loadProcState();
   return st.open;
 }
-
+ 
 // ---------- commands ----------
 function fmt(b) {
   const u = ["B", "KB", "MB", "GB", "TB"];
@@ -250,12 +247,12 @@ function fmt(b) {
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return `${v.toFixed(v < 10 ? 1 : 0)} ${u[i]}`;
 }
-
+ 
 function doCheck() {
   console.log(diskLine());
   process.exitCode = disk().status === "stop" ? 2 : 0;
 }
-
+ 
 function doPre() {
   const d = disk();
   if (d.status === "stop") {
@@ -277,7 +274,7 @@ function doPre() {
     if (b.over) console.log("note: carry-over budget EXCEEDED — recommend reset before proceeding");
   }
 }
-
+ 
 function doPost() {
   const d = disk();
   const w = walk(ROOT);
@@ -309,7 +306,7 @@ function doPost() {
   process.exitCode = (suspicious || budget.over || procs.length > 0 || d.status === "warn") ? 1 : 0;
   if (budget.over || d.status === "stop") process.exitCode = 2;
 }
-
+ 
 function doScan() {
   const w = walk(ROOT);
   console.log(`scan ${ROOT}: ${w.count} files, ${fmt(w.total)} total${w.truncated ? " (capped)" : ""}`);
@@ -320,7 +317,7 @@ function doScan() {
     for (const f of w.big) console.log(`  ${fmt(f.s).padStart(9)}  ${f.p}`);
   }
 }
-
+ 
 function doRecord() {
   // Usage: node guard.mjs record <bytes> <label>
   const bytes = Number(argv[1] || 0);
@@ -334,11 +331,11 @@ function doRecord() {
     process.exitCode = 2;
   }
 }
-
+ 
 function doReset() {
   resetBudget();
 }
-
+ 
 function doTrack() {
   // Usage: node guard.mjs track <id> [label]
   const id = argv[1] || "proc-" + Date.now();
@@ -346,7 +343,7 @@ function doTrack() {
   const st = trackProc(id, label);
   console.log(`tracked: ${id} (${label}) — ${st.open.length} open process(es)`);
 }
-
+ 
 function doClose() {
   // Usage: node guard.mjs close <id>
   const id = argv[1];
@@ -366,86 +363,86 @@ function doClose() {
     for (const p of r.remaining) console.log(`  ${p.id}  (${p.label})  opened ${p.at}`);
   }
 }
-
+ 
 // ---------- session auditor (Layer 4) ----------
 // Aggregates all state (disk, baseline, budget, walk) into a single report.
-// Output: console + optional file export via --out <path>.
-function buildAuditReport() {
-  const d = disk();
-  const w = walk(ROOT);
-  let base = null;
-  try { base = JSON.parse(readFileSync(basePath(), "utf8")); } catch {}
-  const growth = base ? w.total - base.total : 0;
-  const budget = checkBudget();
-  const procs = listProcs();
-  const report = {
-    generatedAt: new Date().toISOString(),
-    root: ROOT,
-    disk: { freeGB: d.freeGB, totalGB: d.totalGB, status: d.status },
-    baseline: base ? { totalBytes: base.total, at: base.at } : null,
-    now: { totalBytes: w.total, fileCount: w.count, truncated: w.truncated },
-    growthBytes: growth,
-    writeBudget: {
-      task: budget.task,
-      usedMB: budget.usedMB,
-      budgetMB: budget.budgetMB,
-      over: budget.over,
-      startedAt: budget.startedAt,
-      writes: budget.writes.map(w2 => ({ bytes: w2.bytes, label: w2.label, at: w2.at })),
-    },
-    openProcesses: procs.map(p => ({ id: p.id, label: p.label, openedAt: p.at })),
-    largeFiles: w.big.map(f => ({ path: f.p, bytes: f.s })),
-    topFiles: w.top.map(f => ({ path: f.p, bytes: f.s })),
-  };
-  return report;
+  // Output: console + optional file export via --out <path>.
+  function buildAuditReport() {
+    const d = disk();
+    const w = walk(ROOT);
+    let base = null;
+    try { base = JSON.parse(readFileSync(basePath(), "utf8")); } catch {}
+    const growth = base ? w.total - base.total : 0;
+    const budget = checkBudget();
+    const procs = listProcs();
+    const report = {
+      generatedAt: new Date().toISOString(),
+      root: ROOT,
+      disk: { freeGB: d.freeGB, totalGB: d.totalGB, status: d.status },
+      baseline: base ? { totalBytes: base.total, at: base.at } : null,
+      now: { totalBytes: w.total, fileCount: w.count, truncated: w.truncated },
+      growthBytes: growth,
+      writeBudget: {
+        task: budget.task,
+        usedMB: budget.usedMB,
+        budgetMB: budget.budgetMB,
+        over: budget.over,
+        startedAt: budget.startedAt,
+        writes: budget.writes.map(w2 => ({ bytes: w2.bytes, label: w2.label, at: w2.at })),
+      },
+      openProcesses: procs.map(p => ({ id: p.id, label: p.label, openedAt: p.at })),
+      largeFiles: w.big.map(f => ({ path: f.p, bytes: f.s })),
+      topFiles: w.top.map(f => ({ path: f.p, bytes: f.s })),
+    };
+    return report;
+  }
+ 
+  function printAuditReport(report) {
+    console.log("## SSD Wear Guard Report");
+    console.log(`- Generated: ${report.generatedAt}`);
+    console.log(`- Working dir: ${report.root}`);
+    console.log(`- Disk free: ${report.disk.freeGB} GB / ${report.disk.totalGB} GB  [${report.disk.status}]`);
+    if (report.baseline)
+      console.log(`- Baseline: ${fmt(report.baseline.totalBytes)} captured at ${report.baseline.at}`);
+    console.log(`- Now: ${fmt(report.now.totalBytes)} total, ${report.now.fileCount} files${report.now.truncated ? " (capped)" : ""}`);
+    console.log(`- Growth this session: ${fmt(report.growthBytes)}`);
+    const b = report.writeBudget;
+    if (b.writes.length > 0) {
+      console.log(`- Write budget (${b.task}): ${b.usedMB} MB / ${b.budgetMB} MB  [${b.over ? "EXCEEDED" : "OK"}]`);
+      for (const wr of b.writes)
+        console.log(`  - ${fmt(wr.bytes)}  ${wr.label}  (${wr.at})`);
+    }
+    if (report.openProcesses.length > 0) {
+      console.log(`- Open processes (${report.openProcesses.length}) — close before handoff:`);
+      for (const p of report.openProcesses)
+        console.log(`  - ${p.id}  (${p.label})  opened ${p.openedAt}`);
+    }
+    if (report.largeFiles.length) {
+      console.log(`- Large log/data files:`);
+      for (const f of report.largeFiles)
+        console.log(`  ${fmt(f.bytes).padStart(9)}  ${f.path}`);
+    }
+    if (report.topFiles.length) {
+      console.log(`- Top files:`);
+      for (const f of report.topFiles.slice(0, 10))
+        console.log(`  ${fmt(f.bytes).padStart(9)}  ${f.path}`);
+    }
+  }
+ 
+  function doReport() {
+    const report = buildAuditReport();
+    printAuditReport(report);
+    // Optional file export
+    const out = flags.out ? String(flags.out) : null;
+    if (out) {
+      writeFileSync(out, JSON.stringify(report, null, 2));
+      console.log(`\nreport exported to ${out}`);
+    }
+    // Exit 2 if budget exceeded or disk at stop
+    if (report.writeBudget.over || report.disk.status === "stop")
+      process.exitCode = 2;
 }
-
-function printAuditReport(report) {
-  console.log("## SSD Wear Guard Report");
-  console.log(`- Generated: ${report.generatedAt}`);
-  console.log(`- Working dir: ${report.root}`);
-  console.log(`- Disk free: ${report.disk.freeGB} GB / ${report.disk.totalGB} GB  [${report.disk.status}]`);
-  if (report.baseline)
-    console.log(`- Baseline: ${fmt(report.baseline.totalBytes)} captured at ${report.baseline.at}`);
-  console.log(`- Now: ${fmt(report.now.totalBytes)} total, ${report.now.fileCount} files${report.now.truncated ? " (capped)" : ""}`);
-  console.log(`- Growth this session: ${fmt(report.growthBytes)}`);
-  const b = report.writeBudget;
-  if (b.writes.length > 0) {
-    console.log(`- Write budget (${b.task}): ${b.usedMB} MB / ${b.budgetMB} MB  [${b.over ? "EXCEEDED" : "OK"}]`);
-    for (const wr of b.writes)
-      console.log(`  - ${fmt(wr.bytes)}  ${wr.label}  (${wr.at})`);
-  }
-  if (report.openProcesses.length > 0) {
-    console.log(`- Open processes (${report.openProcesses.length}) — close before handoff:`);
-    for (const p of report.openProcesses)
-      console.log(`  - ${p.id}  (${p.label})  opened ${p.openedAt}`);
-  }
-  if (report.largeFiles.length) {
-    console.log(`- Large log/data files:`);
-    for (const f of report.largeFiles)
-      console.log(`  ${fmt(f.bytes).padStart(9)}  ${f.path}`);
-  }
-  if (report.topFiles.length) {
-    console.log(`- Top files:`);
-    for (const f of report.topFiles.slice(0, 10))
-      console.log(`  ${fmt(f.bytes).padStart(9)}  ${f.path}`);
-  }
-}
-
-function doReport() {
-  const report = buildAuditReport();
-  printAuditReport(report);
-  // Optional file export
-  const out = flags.out ? String(flags.out) : null;
-  if (out) {
-    writeFileSync(out, JSON.stringify(report, null, 2));
-    console.log(`\nreport exported to ${out}`);
-  }
-  // Exit 2 if budget exceeded or disk at stop
-  if (report.writeBudget.over || report.disk.status === "stop")
-    process.exitCode = 2;
-}
-
+ 
 switch (cmd) {
   case "pre": doPre(); break;
   case "post": doPost(); break;
