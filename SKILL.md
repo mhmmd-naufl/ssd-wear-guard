@@ -25,18 +25,20 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 - Do NOT let log files grow without rotation/truncation.
 - Keep work in ONE working directory. Avoid full project copies.
 - **After each significant write (install, build, generate, log flush): call `node scripts/guard.mjs record <bytes> <label>`**
+- **When starting any long-running process (dev server, watcher, test loop, background build): call `node scripts/guard.mjs track <id> [label]`**
 
 ### After the task completes (or before handing control back to user):
-1. Run: `node scripts/guard.mjs post`
-2. After `post`, record each significant write:
+1. **Close all tracked processes**: for each id still open, run `node scripts/guard.mjs close <id>` (the agent knows the PIDs it started; stop the process, then close it in the tracker).
+2. Run: `node scripts/guard.mjs post`
+3. After `post`, record any writes not yet logged:
    - `node scripts/guard.mjs record <bytes> <label>` (e.g., after npm install, build output, dataset generation, log flush)
-3. If exit code === 1 (growth ≥ 500 MB or large log files found): REPORT to user:
+4. If exit code === 1 (growth ≥ 500 MB or large log files found): REPORT to user:
    - `⚠️ Write spike detected: X MB written this session.`
    - List large log/data files found.
    - Suggest cleanup.
-4. If exit code === 2: WARN `SSD now critically low after this task.`
-5. Run: `node scripts/guard.mjs check`
-6. If exit code === 2: WARN `SSD now critically low after this task.`
+5. If exit code === 2: WARN `SSD now critically low after this task.`
+6. Run: `node scripts/guard.mjs check`
+7. If exit code === 2: WARN `SSD now critically low after this task.`
 
 ### Heavy operations requiring explicit user confirmation BEFORE starting:
 - Installing large dependency trees (`npm install`, `pip install`, `cargo build`, etc.)
@@ -56,6 +58,8 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 | `node scripts/guard.mjs scan` | One-off inspection | 0=ok |
 | `node scripts/guard.mjs record <bytes> <label>` | After each significant write | 0=ok, 2=budget exceeded |
 | `node scripts/guard.mjs reset` | Clear recorded writes for current task (new session) | 0=ok |
+| `node scripts/guard.mjs track <id> [label]` | Register a long-running process (server, watcher, test loop) when starting it | 0=ok |
+| `node scripts/guard.mjs close <id>` | Mark a tracked process as stopped | 0=ok, 1=unknown id |
 | `node scripts/guard.mjs report` | Full session audit report (console + optional `--out <file>` export) | 0=ok, 2=budget exceeded / disk stop |
 
 ### Write Budget (Layer 2)
@@ -77,6 +81,24 @@ Each session tracks cumulative write volume against a per-task-type budget:
 - **State file**: `ssd-guard-budget-<hash>.json` in tmpdir, one per (ROOT + task type) pair
 - **Start fresh**: `node scripts/guard.mjs reset` clears recorded writes so the budget counter restarts (state persists in tmpdir across sessions otherwise)
 - **Carry-over detection**: `pre` shows leftover budget from a previous session with the same task type and recommends `reset`
+
+### Process Sentinel (Layer 3)
+
+Long-running processes (dev servers, watchers, test loops, background builds) are the
+single biggest source of uncontrolled SSD wear — they keep writing while you forget they
+exist. This skill tracks them so nothing leaks:
+
+- **Track** — when the agent starts a long-running process, it MUST call
+  `node scripts/guard.mjs track <id> [label]` immediately (e.g. `track dev-1 "vite dev server"`).
+- **Close** — when the process is stopped, call `node scripts/guard.mjs close <id>`.
+- **Post gate** — `post` and `report` list every still-open tracked process (exit 1 if any
+  remain). The agent MUST close all tracked processes before handing control back to the user.
+- The state file is `ssd-guard-procs-<hash>.json` in tmpdir (one per working directory).
+  It is NOT auto-cleared: if a tracked process outlives the session, it keeps showing up in
+  `post` until closed or the tmpdir is wiped.
+- **No auto-kill**: this skill records intent, it does not terminate processes. Killing is
+  left to the agent (which knows the PID) or the user — auto-kill from a guardrail would be
+  dangerous and platform-specific.
 
 ## CONFIGURATION (agent may pass flags)
 

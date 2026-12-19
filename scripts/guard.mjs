@@ -201,6 +201,48 @@ function basePath() {
   return join(tmpdir(), `ssd-guard-${h}.json`);
 }
 
+// ---------- process sentinel (Layer 3) ----------
+// Tracks long-running processes the agent has started (dev servers, watchers,
+// test loops, background builds). No auto-kill — the skill is guardrails, not
+// a process manager. Agent MUST call `close` for each tracked process before
+// handoff; `post`/`report` flag anything still open (exit 1).
+function procPath() {
+  const h = createHash("sha1").update(ROOT).digest("hex").slice(0, 8);
+  return join(tmpdir(), `ssd-guard-procs-${h}.json`);
+}
+function loadProcState() {
+  try {
+    return JSON.parse(readFileSync(procPath(), "utf8"));
+  } catch {
+    return { open: [] };
+  }
+}
+function saveProcState(st) {
+  writeFileSync(procPath(), JSON.stringify(st, null, 2));
+}
+// Track a newly started long-running process.
+//   `node guard.mjs track <id> <label>`  (id: arbitrary token, e.g. "dev-server-1")
+function trackProc(id, label) {
+  const st = loadProcState();
+  st.open.push({ id, label: label || id, at: new Date().toISOString() });
+  saveProcState(st);
+  return st;
+}
+// Mark a process as closed.
+//   `node guard.mjs close <id>`
+function closeProc(id) {
+  const st = loadProcState();
+  const before = st.open.length;
+  st.open = st.open.filter(p => p.id !== id);
+  saveProcState(st);
+  return { closed: before - st.open.length, remaining: st.open };
+}
+// List open tracked processes.
+function listProcs() {
+  const st = loadProcState();
+  return st.open;
+}
+
 // ---------- commands ----------
 function fmt(b) {
   const u = ["B", "KB", "MB", "GB", "TB"];
@@ -244,6 +286,7 @@ function doPost() {
   const growth = base ? w.total - base.total : 0;
   const suspicious = growth >= Number(cfg.suspiciousMB) * 1e6;
   const budget = checkBudget();
+  const procs = listProcs();
   console.log(diskLine());
   console.log(`now: ${w.count} files, ${fmt(w.total)} total`);
   if (base) console.log(`growth this session: ${fmt(growth)} (baseline ${fmt(base.total)})`);
@@ -256,8 +299,14 @@ function doPost() {
   } else {
     for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
   }
+  // Process sentinel (Layer 3)
+  if (procs.length > 0) {
+    console.log(`open processes (${procs.length}) — close each before handoff:`);
+    for (const p of procs) console.log(`  ${p.id}  (${p.label})  opened ${p.at}`);
+    console.log("close them with: node guard.mjs close <id>");
+  }
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
-  process.exitCode = (suspicious || budget.over || d.status === "stop") ? 1 : 0;
+  process.exitCode = (suspicious || budget.over || procs.length > 0 || d.status === "warn") ? 1 : 0;
   if (budget.over || d.status === "stop") process.exitCode = 2;
 }
 
@@ -290,6 +339,34 @@ function doReset() {
   resetBudget();
 }
 
+function doTrack() {
+  // Usage: node guard.mjs track <id> [label]
+  const id = argv[1] || "proc-" + Date.now();
+  const label = argv[2] || id;
+  const st = trackProc(id, label);
+  console.log(`tracked: ${id} (${label}) — ${st.open.length} open process(es)`);
+}
+
+function doClose() {
+  // Usage: node guard.mjs close <id>
+  const id = argv[1];
+  if (!id) {
+    console.log("usage: node guard.mjs close <id>");
+    process.exitCode = 1;
+    return;
+  }
+  const r = closeProc(id);
+  if (r.closed === 0) {
+    console.log(`no open process with id "${id}" (already closed or never tracked)`);
+  } else {
+    console.log(`closed: ${id} — ${r.remaining.length} still open`);
+  }
+  if (r.remaining.length > 0) {
+    console.log("still open:");
+    for (const p of r.remaining) console.log(`  ${p.id}  (${p.label})  opened ${p.at}`);
+  }
+}
+
 // ---------- session auditor (Layer 4) ----------
 // Aggregates all state (disk, baseline, budget, walk) into a single report.
 // Output: console + optional file export via --out <path>.
@@ -300,6 +377,7 @@ function buildAuditReport() {
   try { base = JSON.parse(readFileSync(basePath(), "utf8")); } catch {}
   const growth = base ? w.total - base.total : 0;
   const budget = checkBudget();
+  const procs = listProcs();
   const report = {
     generatedAt: new Date().toISOString(),
     root: ROOT,
@@ -315,6 +393,7 @@ function buildAuditReport() {
       startedAt: budget.startedAt,
       writes: budget.writes.map(w2 => ({ bytes: w2.bytes, label: w2.label, at: w2.at })),
     },
+    openProcesses: procs.map(p => ({ id: p.id, label: p.label, openedAt: p.at })),
     largeFiles: w.big.map(f => ({ path: f.p, bytes: f.s })),
     topFiles: w.top.map(f => ({ path: f.p, bytes: f.s })),
   };
@@ -335,6 +414,11 @@ function printAuditReport(report) {
     console.log(`- Write budget (${b.task}): ${b.usedMB} MB / ${b.budgetMB} MB  [${b.over ? "EXCEEDED" : "OK"}]`);
     for (const wr of b.writes)
       console.log(`  - ${fmt(wr.bytes)}  ${wr.label}  (${wr.at})`);
+  }
+  if (report.openProcesses.length > 0) {
+    console.log(`- Open processes (${report.openProcesses.length}) — close before handoff:`);
+    for (const p of report.openProcesses)
+      console.log(`  - ${p.id}  (${p.label})  opened ${p.openedAt}`);
   }
   if (report.largeFiles.length) {
     console.log(`- Large log/data files:`);
@@ -367,10 +451,12 @@ switch (cmd) {
   case "post": doPost(); break;
   case "record": doRecord(); break;
   case "reset": doReset(); break;
+  case "track": doTrack(); break;
+  case "close": doClose(); break;
   case "report": doReport(); break;
   case "scan": doScan(); break;
   case "check": case "default": doCheck(); break;
   default:
-    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|reset|report|scan> [--dir <path>] [--task build|install|log|data|test] [--budgetMB <n>] [--out <file>] [--warnGB 20] [--stopGB 15]`);
+    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|reset|track|close|report|scan> [--dir <path>] [--task build|install|log|data|test] [--budgetMB <n>] [--out <file>] [--warnGB 20] [--stopGB 15]`);
     process.exitCode = 1;
 }

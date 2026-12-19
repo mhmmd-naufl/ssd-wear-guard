@@ -56,7 +56,9 @@ If the agent follows `SKILL.md`, the two commands above are **automatically exec
 | `scan` | One-off: list largest files + large log/data files in working directory. |
 | `record <bytes> <label>` | (Layer 2) Record write event to session log. Use after each significant write (install, build, generate dataset). Exit 2 if task-type budget exceeded. |
 | `reset` | (Layer 2) Clear recorded writes for the current task type so the budget counter restarts from zero. |
-| `report` | (Layer 4) Full session audit: disk, baseline vs now, growth, write budget with per-event breakdown, large files, top files. `--out <file>` also exports JSON. Exit 2 if budget exceeded or disk at stop. |
+| `track <id> [label]` | (Layer 3) Register a long-running process (dev server, watcher, test loop) when starting it. |
+| `close <id>` | (Layer 3) Mark a tracked process as stopped. `post`/`report` list anything still open (exit 1). |
+| `report` | (Layer 4) Full session audit: disk, baseline vs now, growth, write budget with per-event breakdown, open processes, large files, top files. `--out <file>` also exports JSON. Exit 2 if budget exceeded or disk at stop. |
 
 Exit codes:
 - `0` — OK
@@ -86,6 +88,21 @@ This skill tracks cumulative write volume per session against a per-task-type bu
 - **Reset**: `node guard.mjs reset` clears the write counter (use when starting a new session or project).
 - State stored in tmpdir as `ssd-guard-budget-<hash>.json` (one file per ROOT + task type).
 
+## Process Sentinel (Layer 3)
+
+Long-running processes (dev servers, watchers, test loops, background builds) keep writing
+to disk while nobody remembers they exist. This skill tracks them so nothing leaks:
+
+- When the agent starts a long-running process, it calls
+  `node guard.mjs track <id> [label]` (e.g. `track dev-1 "vite dev server"`).
+- When the process is stopped, it calls `node guard.mjs close <id>`.
+- `post` and `report` list every still-open tracked process; if any remain, exit code is 1,
+  reminding the agent to close everything before handoff.
+- State stored in tmpdir as `ssd-guard-procs-<hash>.json` (one file per working directory).
+- **No auto-kill**: the skill records intent, it does not terminate processes. The agent
+  (which knows the PID) or the user does the killing; the sentinel just makes sure it
+  actually happens and is visible.
+
 ## Optional Flags
 
 ```
@@ -114,7 +131,7 @@ node guard.mjs post --suspiciousMB 1000
 | Log runaway (infinite loop) | Detect large `.log`/`.out` files + flag session growth |
 | Cache/build accumulation | Disk space threshold + baseline comparison |
 | Heavy ops when SSD nearly full | `check`/`pre` gate blocks at < 15% |
-| Unbounded background processes | Skill rules: timeout, stop watcher/server, cleanup |
+| Unbounded background processes | `track`/`close` process sentinel (Layer 3) + skill rules: timeout, stop watcher/server, cleanup |
 | Repeated project copies | Rule: single working directory, avoid large duplication |
 
 ## Limitations

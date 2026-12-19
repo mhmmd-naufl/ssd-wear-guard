@@ -20,15 +20,18 @@ Use this checklist when an AI agent is about to do file-writing work, builds, te
 - [ ] Long-running commands have timeouts.
 - [ ] Unexpected large output is stopped and summarized.
 - [ ] After each significant write (install, build output, dataset generation, log flush): call `node guard.mjs record <bytes> <label>`
+- [ ] When starting any long-running process (dev server, watcher, test loop): call `node guard.mjs track <id> [label]`
 
 ## After the task
 
-- [ ] Background processes are stopped.
+- [ ] Close all tracked processes: for each id open, call `node guard.mjs close <id>`
+- [ ] Verify no open tracked processes: `node guard.mjs post` must not list any
 - [ ] Temporary files are removed.
 - [ ] Caches/build artifacts are cleaned if safe.
 - [ ] Logs are rotated or truncated.
-- [ ] Run `node guard.mjs post` — growth is below suspicious threshold, no new huge log files.
+- [ ] Run `node guard.mjs post` — growth is below suspicious threshold, no new huge log files, no open tracked processes.
 - [ ] Run `node guard.mjs check` — free space still above 15%.
+- [ ] For a structured end-of-session report, run `node guard.mjs report` (with `--out <file>` to export JSON).
 - [ ] User is told:
   - [ ] what was created
   - [ ] what was deleted
