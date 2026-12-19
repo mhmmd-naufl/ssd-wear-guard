@@ -3,6 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%E2%89%A518.17-3c873a?style=flat-square)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-2ea44f?style=flat-square)](#requirements)
 [![Layers](https://img.shields.io/badge/layers-5-4b5563?style=flat-square)](#layers)
+[![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 
 Guardrails for AI agents that write to your SSD. SSD Wear Guard limits runaway logs,
 cache bloat, repeated builds, large copies, and background processes that never stop.
@@ -203,6 +204,8 @@ node --test tests/
 Zero-dependency `node:test` suite covering thresholds, CLI validation, budget
 accounting past 200 events, task stickiness, sentinel, report schema/export errors,
 cleanup dry-run vs `--yes`, unicode/space paths, corrupted state, and depth cap.
+The suite runs in GitHub Actions across Windows, macOS, and Linux (Node 18.17, 20, 22)
+and is not required at runtime or included in the Agensi upload zip.
 
 ## Limitations
 
@@ -212,3 +215,7 @@ cleanup dry-run vs `--yes`, unicode/space paths, corrupted state, and depth cap.
 - Scans are capped at 40 directory levels and 200,000 files by default; hits are noted
   in output and via `truncated` / `depthCapped` in report JSON.
 - Disk thresholds are absolute GB values, not percentages. Set them for your drive.
+
+## License
+
+[MIT](LICENSE) © mhmmd-naufl
