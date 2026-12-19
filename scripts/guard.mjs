@@ -351,15 +351,15 @@ function doPre() {
   console.log(diskLine());
   console.log(`baseline: ${w.count} files, ${fmt(w.total)} total in ${ROOT}`);
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
-  if (w.depthCut) console.log("note: directory depth cap (40) reached — deeper folders were skipped");
+  if (w.depthCut) console.log("note: directory depth cap (40) reached; deeper folders were skipped");
   for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
   // New session: ignore a stale active task unless --task was passed explicitly
   taskType({ fresh: true });
   // Show leftover budget from prior session (if any)
   const b = checkBudget();
   if (b.writes.length > 0) {
-    console.log(`note: carry-over budget (${b.task}): ${b.usedMB} / ${b.budgetMB} MB recorded previously — run \`reset\` to start fresh`);
-    if (b.over) console.log("note: carry-over budget EXCEEDED — recommend reset before proceeding");
+    console.log(`note: carry-over budget (${b.task}): ${b.usedMB} / ${b.budgetMB} MB recorded previously; run \`reset\` to start fresh`);
+    if (b.over) console.log("note: carry-over budget EXCEEDED; recommend reset before proceeding");
   }
   process.exitCode = d.status === "warn" ? 1 : 0;
 }
@@ -376,7 +376,7 @@ function doPost() {
   console.log(diskLine());
   console.log(`now: ${w.count} files, ${fmt(w.total)} total`);
   if (base) console.log(`growth this session: ${fmt(growth)} (baseline ${fmt(base.total)})`);
-  else console.log("note: no baseline captured — run `pre` before the task to measure growth");
+  else console.log("note: no baseline captured; run `pre` before the task to measure growth");
   if (suspicious) console.log("WARNING: large write spike - review before continuing.");
   // Budget report (Layer 2)
   if (budget.writes.length > 0) {
@@ -388,12 +388,12 @@ function doPost() {
   }
   // Process sentinel (Layer 3)
   if (procs.length > 0) {
-    console.log(`open processes (${procs.length}) — close each before handoff:`);
+    console.log(`open processes (${procs.length}): close each before handoff:`);
     for (const p of procs) console.log(`  ${p.id}  (${p.label})  opened ${p.at}`);
     console.log("close them with: node guard.mjs close <id>");
   }
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
-  if (w.depthCut) console.log("note: directory depth cap (40) reached — deeper folders were skipped");
+  if (w.depthCut) console.log("note: directory depth cap (40) reached; deeper folders were skipped");
   process.exitCode = (!base || suspicious || budget.over || procs.length > 0 || d.status === "warn") ? 1 : 0;
   if (budget.over || d.status === "stop") process.exitCode = 2;
 }
@@ -401,7 +401,7 @@ function doPost() {
 function doScan() {
   const w = walk(ROOT);
   console.log(`scan ${ROOT}: ${w.count} files, ${fmt(w.total)} total${w.truncated ? " (capped)" : ""}${w.depthCut ? " (depth cap)" : ""}`);
-  if (w.depthCut) console.log("note: directory depth cap (40) reached — deeper folders were skipped");
+  if (w.depthCut) console.log("note: directory depth cap (40) reached; deeper folders were skipped");
   console.log("\ntop files:");
   for (const f of w.top) console.log(`  ${fmt(f.s).padStart(9)}  ${f.p}`);
   if (w.big.length) {
@@ -438,7 +438,7 @@ function doTrack() {
   const id = args[0] || "proc-" + Date.now();
   const label = args[1] || id;
   const st = trackProc(id, label);
-  console.log(`tracked: ${id} (${label}) — ${st.open.length} open process(es)`);
+  console.log(`tracked: ${id} (${label}); ${st.open.length} open process(es)`);
 }
  
 function doClose() {
@@ -454,7 +454,7 @@ function doClose() {
     console.log(`no open process with id "${id}" (already closed or never tracked)`);
     process.exitCode = 1;
   } else {
-    console.log(`closed: ${id} — ${r.remaining.length} still open`);
+    console.log(`closed: ${id}; ${r.remaining.length} still open`);
   }
   if (r.remaining.length > 0) {
     console.log("still open:");
@@ -640,7 +640,7 @@ function doClean() {
     if (report.baseline)
       console.log(`- Baseline: ${fmt(report.baseline.totalBytes)} captured at ${report.baseline.at}`);
     console.log(`- Now: ${fmt(report.now.totalBytes)} total, ${report.now.fileCount} files${report.now.truncated ? " (capped)" : ""}${report.now.depthCapped ? " (depth cap)" : ""}`);
-    if (report.now.depthCapped) console.log("  note: directory depth cap (40) reached — deeper folders were skipped");
+    if (report.now.depthCapped) console.log("  note: directory depth cap (40) reached; deeper folders were skipped");
     console.log(`- Growth this session: ${fmt(report.growthBytes)}`);
     const b = report.writeBudget;
     if (b.writes.length > 0) {
@@ -649,7 +649,7 @@ function doClean() {
         console.log(`  - ${fmt(wr.bytes)}  ${wr.label}  (${wr.at})`);
     }
     if (report.openProcesses.length > 0) {
-      console.log(`- Open processes (${report.openProcesses.length}) — close before handoff:`);
+      console.log(`- Open processes (${report.openProcesses.length}) ; close before handoff:`);
       for (const p of report.openProcesses)
         console.log(`  - ${p.id}  (${p.label})  opened ${p.openedAt}`);
     }

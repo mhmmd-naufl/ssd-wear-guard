@@ -6,7 +6,7 @@ Use this checklist when an AI agent is about to do file-writing work, builds, te
 
 - [ ] I know the working directory.
 - [ ] I know whether the task will create large files.
-- [ ] Run `node guard.mjs pre` (or `check` for a quick gate) — free space is above the stop threshold (default 15 GB), baseline captured.
+- [ ] Run `node guard.mjs pre` (or `check` for a quick gate): free space is above the stop threshold (default 15 GB), baseline captured.
 - [ ] If `pre` reports a carry-over budget from a previous session, run `node guard.mjs reset` (or `reset --task <name>`) before writing.
 - [ ] If `check` or `pre` exits 2: I stopped, warned the user, and asked before continuing.
 - [ ] I confirmed whether cleanup is allowed.
@@ -30,8 +30,8 @@ Use this checklist when an AI agent is about to do file-writing work, builds, te
 - [ ] Temporary files are removed.
 - [ ] Caches/build artifacts are cleaned if safe.
 - [ ] Logs are rotated or truncated.
-- [ ] Run `node guard.mjs post` — growth is below suspicious threshold, no new huge log files, no open tracked processes.
-- [ ] Run `node guard.mjs check` — free space still above the stop threshold (default 15 GB).
+- [ ] Run `node guard.mjs post`: growth is below suspicious threshold, no new huge log files, no open tracked processes.
+- [ ] Run `node guard.mjs check`: free space still above the stop threshold (default 15 GB).
 - [ ] For a structured end-of-session report, run `node guard.mjs report` (with `--out <file>` to export JSON).
 - [ ] If disk is low or caches/logs accumulated: run `node guard.mjs plan`, show the user, and only run `node guard.mjs clean --yes` after the user confirms.
 - [ ] User is told:

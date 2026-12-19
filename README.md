@@ -8,8 +8,8 @@
 Guardrails for AI agents that write to your SSD. SSD Wear Guard limits runaway logs,
 cache bloat, repeated builds, large copies, and background processes that never stop.
 
-Auto-enforced: an agent with this skill installed runs the workflow on its own — no
-manual prompting from the user.
+The agent runs these checks on its own once the skill is installed. The user does
+not need to prompt it.
 
 ```text
 pre  →  record / track  →  close  →  post  →  report  →  plan / clean
@@ -52,7 +52,7 @@ For custom agents: inject `SKILL.md` into the system prompt and expose `scripts/
 
 ## Quick Start
 
-The agent runs these automatically. Run them manually only to inspect or test:
+The agent runs these on its own. Run them manually only to inspect or test:
 
 ```bash
 node scripts/guard.mjs pre --task build
@@ -64,7 +64,7 @@ node scripts/guard.mjs post
 
 node scripts/guard.mjs report --out ssd-audit.json
 node scripts/guard.mjs plan
-node scripts/guard.mjs clean --yes
+# run `clean --yes` only after the user approves the plan
 ```
 
 ## Commands
@@ -90,8 +90,8 @@ All commands accept shared flags, e.g. `post --dir "C:\Projects\app" --suspiciou
 | Code | Meaning |
 |------|---------|
 | `0` | OK |
-| `1` | Warning or invalid input — growth spike, large files, open processes, disk warn, missing baseline on `post`, cleanup/export failure, bad flags |
-| `2` | Block — disk below stop threshold, or write budget exceeded |
+| `1` | Warning or invalid input: growth spike, large files, open processes, disk warn, missing baseline on `post`, cleanup/export failure, bad flags |
+| `2` | Block: disk below stop threshold, or write budget exceeded |
 
 ## Write Budget
 
@@ -108,7 +108,7 @@ All commands accept shared flags, e.g. `post --dir "C:\Projects\app" --suspiciou
 - `--budgetMB <n>` overrides the budget for one invocation only.
 - `usedMB` is cumulative across all writes; `report` keeps the latest 200 event details.
 - `pre` shows carry-over budget from earlier sessions. Run `reset` to start clean.
-- State lives in the OS temp directory as `ssd-guard-budget-<hash>-<task>.json`.
+- All state lives in the OS temp directory (see State Files).
 
 ## Process Sentinel
 
@@ -173,7 +173,7 @@ Cleanable items: cache/build dirs (`node_modules`, `.cache`, `__pycache__`, `dis
 | `--suspiciousMB <n>` | `500` | Flag session growth at or above this size (MB) |
 | `--maxFiles <n>` | `200000` | Maximum files scanned |
 | `--skip "a,b,c"` | see below | Directory names to skip; replaces the default list |
-| `--out <path>` | — | Export `report` JSON |
+| `--out <path>` | none | Export `report` JSON |
 | `--yes` | off | Execute deletions with `clean` |
 
 Default `--skip`: `node_modules,.git,dist,build,.next,__pycache__,.venv,.cache`.
@@ -198,7 +198,7 @@ Corrupted or missing state files are treated as empty and never crash the CLI.
 ## Testing
 
 ```bash
-node --test tests/
+node --test tests/guard.test.mjs
 ```
 
 Zero-dependency `node:test` suite covering thresholds, CLI validation, budget
@@ -209,8 +209,8 @@ and is not required at runtime or included in the Agensi upload zip.
 
 ## Limitations
 
-- Minimizes risk; does not guarantee SSD endurance (TBW) and does not read S.M.A.R.T.
-  data — use CrystalDiskInfo or `smartctl` for drive health.
+- Minimizes risk; it does not guarantee SSD endurance (TBW) and does not read
+  S.M.A.R.T. data. Use CrystalDiskInfo or `smartctl` for drive health.
 - Cannot stop processes it did not start.
 - Scans are capped at 40 directory levels and 200,000 files by default; hits are noted
   in output and via `truncated` / `depthCapped` in report JSON.
