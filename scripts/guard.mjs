@@ -67,6 +67,23 @@ function numFlags(f) {
   return out;
 }
 const ROOT = flags.dir ? String(flags.dir) : process.cwd();
+
+// Positional arguments (everything not consumed as a --flag or its value).
+const VALUE_FLAGS = new Set([
+  "warnGB", "stopGB", "bigFileMB", "suspiciousMB",
+  "maxFiles", "skip", "dir", "task", "budgetMB", "out",
+]);
+function positionals(argv) {
+  const out = [];
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      if (VALUE_FLAGS.has(a.slice(2)) && argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) i++;
+    } else out.push(a);
+  }
+  return out;
+}
+const args = positionals(argv);
  
 // ---------- write budget (Layer 2) ----------
 // Task type: via --task flag, or inferred from markers in ROOT.
@@ -108,7 +125,8 @@ function recordWrite(bytes, label) {
   const task = taskType();
   const st = loadBudgetState(task);
   st.task = task;
-  if (!st.budgetMB) st.budgetMB = budgetFor(task);
+  if (cfg.budgetMB !== undefined) st.budgetMB = cfg.budgetMB;
+  else if (!st.budgetMB) st.budgetMB = budgetFor(task);
   st.writes.push({ bytes, label, at: new Date().toISOString() });
   if (st.writes.length > 200) st.writes.splice(0, st.writes.length - 200);
   saveBudgetState(st);
@@ -124,7 +142,7 @@ function checkBudget() {
   const task = taskType();
   const st = loadBudgetState(task);
   const usedMB = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
-  const budget = st.budgetMB ?? budgetFor(task);
+  const budget = cfg.budgetMB !== undefined ? cfg.budgetMB : (st.budgetMB ?? budgetFor(task));
   return {
     task,
     usedMB: +usedMB.toFixed(2),
@@ -252,7 +270,8 @@ function fmt(b) {
  
 function doCheck() {
   console.log(diskLine());
-  process.exitCode = disk().status === "stop" ? 2 : 0;
+  const st = disk().status;
+  process.exitCode = st === "stop" ? 2 : st === "warn" ? 1 : 0;
 }
  
 function doPre() {
@@ -275,6 +294,7 @@ function doPre() {
     console.log(`note: carry-over budget (${b.task}): ${b.usedMB} / ${b.budgetMB} MB recorded previously — run \`reset\` to start fresh`);
     if (b.over) console.log("note: carry-over budget EXCEEDED — recommend reset before proceeding");
   }
+  process.exitCode = d.status === "warn" ? 1 : 0;
 }
  
 function doPost() {
@@ -322,8 +342,13 @@ function doScan() {
  
 function doRecord() {
   // Usage: node guard.mjs record <bytes> <label>
-  const bytes = Number(argv[1] || 0);
-  const label = argv[2] || "unlabeled";
+  const bytes = Number(args[0]);
+  const label = args[1] || "unlabeled";
+  if (args[0] === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    console.log("usage: node guard.mjs record <bytes> <label>");
+    process.exitCode = 1;
+    return;
+  }
   const st = recordWrite(bytes, label);
   const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
   const budget = st.budgetMB;
@@ -340,15 +365,15 @@ function doReset() {
  
 function doTrack() {
   // Usage: node guard.mjs track <id> [label]
-  const id = argv[1] || "proc-" + Date.now();
-  const label = argv[2] || id;
+  const id = args[0] || "proc-" + Date.now();
+  const label = args[1] || id;
   const st = trackProc(id, label);
   console.log(`tracked: ${id} (${label}) — ${st.open.length} open process(es)`);
 }
  
 function doClose() {
   // Usage: node guard.mjs close <id>
-  const id = argv[1];
+  const id = args[0];
   if (!id) {
     console.log("usage: node guard.mjs close <id>");
     process.exitCode = 1;
@@ -357,6 +382,7 @@ function doClose() {
   const r = closeProc(id);
   if (r.closed === 0) {
     console.log(`no open process with id "${id}" (already closed or never tracked)`);
+    process.exitCode = 1;
   } else {
     console.log(`closed: ${id} — ${r.remaining.length} still open`);
   }
@@ -577,9 +603,11 @@ function doClean() {
       writeFileSync(out, JSON.stringify(report, null, 2));
       console.log(`\nreport exported to ${out}`);
     }
-    // Exit 2 if budget exceeded or disk at stop
+    // Exit 2 if budget exceeded or disk at stop; exit 1 if tracked processes remain open
     if (report.writeBudget.over || report.disk.status === "stop")
       process.exitCode = 2;
+    else if (report.openProcesses.length > 0)
+      process.exitCode = 1;
 }
  
 switch (cmd) {

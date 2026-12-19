@@ -11,11 +11,11 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 
 ### Before ANY task that may write heavily (build, install, generate, test, server, copy large dirs):
 1. Run: `node scripts/guard.mjs pre`
-2. If exit code === 2 (disk < 15% free): STOP. Tell user:  
-   `SSD space critically low (<15% free). Cannot proceed safely.`  
+2. If exit code === 2 (free space below stop threshold, default 15 GB): STOP. Tell user:  
+   `SSD space critically low (<15 GB free). Cannot proceed safely.`  
    Ask for confirmation to continue.
-3. If exit code === 1 (disk < 20% free): WARN user:  
-   `SSD space low (<20% free). Proceeding with caution.`  
+3. If exit code === 1 (free space below warn threshold, default 20 GB): WARN user:  
+   `SSD space low (<20 GB free). Proceeding with caution.`  
    Then continue.
 4. Baseline is now captured.
 
@@ -52,15 +52,15 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 
 | Command | When | Exit codes |
 |---------|------|------------|
-| `node scripts/guard.mjs pre` | Before heavy-write task | 0=ok, 1=warn, 2=block |
+| `node scripts/guard.mjs pre` | Before heavy-write task | 0=ok, 1=warn, 2=block (disk below stop threshold) |
 | `node scripts/guard.mjs post` | After heavy-write task | 0=ok, 1=warn (spike/large files), 2=block (budget/disk) |
 | `node scripts/guard.mjs check` | Quick gate anytime | 0=ok, 1=warn, 2=block |
 | `node scripts/guard.mjs scan` | One-off inspection | 0=ok |
-| `node scripts/guard.mjs record <bytes> <label>` | After each significant write | 0=ok, 2=budget exceeded |
+| `node scripts/guard.mjs record <bytes> <label>` | After each significant write | 0=ok, 1=invalid usage, 2=budget exceeded |
 | `node scripts/guard.mjs reset` | Clear recorded writes for current task (new session) | 0=ok |
 | `node scripts/guard.mjs track <id> [label]` | Register a long-running process (server, watcher, test loop) when starting it | 0=ok |
 | `node scripts/guard.mjs close <id>` | Mark a tracked process as stopped | 0=ok, 1=unknown id |
-| `node scripts/guard.mjs report` | Full session audit report (console + optional `--out <file>` export) | 0=ok, 2=budget exceeded / disk stop |
+| `node scripts/guard.mjs report` | Full session audit report (console + optional `--out <file>` export) | 0=ok, 1=open tracked processes, 2=budget exceeded / disk stop |
 | `node scripts/guard.mjs plan` | List cleanable cache/build/log files + reclaimable size (dry-run) | 0=ok |
 | `node scripts/guard.mjs clean [--yes]` | Delete cleanable files. Dry-run by default; `--yes` executes | 0=ok, 1=some deletions failed |
 
@@ -123,8 +123,8 @@ when you want a structured artifact):
 - Prints a full audit: disk status, baseline vs now, session growth, write budget with per-event
   breakdown, large log/data files, and top files by size.
 - `--out <path>` also writes the same data as JSON (machine-readable) next to the console report.
-- Exit 2 if the write budget is exceeded or the disk is at stop status — so `report` is safe to
-  use as a final gate.
+- Exit 2 if the write budget is exceeded or the disk is at stop status; exit 1 if any
+  tracked processes are still open — so `report` is safe to use as a final gate.
 
 The JSON schema (used by `--out`):
 ```json
@@ -140,6 +140,7 @@ The JSON schema (used by `--out`):
     "startedAt": "ISO|null",
     "writes": [ { "bytes": 0, "label": "str", "at": "ISO" } ]
   },
+  "openProcesses": [ { "id": "str", "label": "str", "openedAt": "ISO" } ],
   "largeFiles": [ { "path": "str", "bytes": 0 } ],
   "topFiles":   [ { "path": "str", "bytes": 0 } ]
 }
