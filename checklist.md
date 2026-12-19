@@ -32,6 +32,7 @@ Use this checklist when an AI agent is about to do file-writing work, builds, te
 - [ ] Run `node guard.mjs post` — growth is below suspicious threshold, no new huge log files, no open tracked processes.
 - [ ] Run `node guard.mjs check` — free space still above 15%.
 - [ ] For a structured end-of-session report, run `node guard.mjs report` (with `--out <file>` to export JSON).
+- [ ] If disk is low or caches/logs accumulated: run `node guard.mjs plan`, show the user, and only run `node guard.mjs clean --yes` after the user confirms.
 - [ ] User is told:
   - [ ] what was created
   - [ ] what was deleted

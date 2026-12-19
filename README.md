@@ -59,6 +59,8 @@ If the agent follows `SKILL.md`, the two commands above are **automatically exec
 | `track <id> [label]` | (Layer 3) Register a long-running process (dev server, watcher, test loop) when starting it. |
 | `close <id>` | (Layer 3) Mark a tracked process as stopped. `post`/`report` list anything still open (exit 1). |
 | `report` | (Layer 4) Full session audit: disk, baseline vs now, growth, write budget with per-event breakdown, open processes, large files, top files. `--out <file>` also exports JSON. Exit 2 if budget exceeded or disk at stop. |
+| `plan` | (Layer 5) Dry-run listing of cleanable cache/build/log/temp files with per-item size and total reclaimable. |
+| `clean [--yes]` | (Layer 5) Delete cleanable files. Dry-run by default; `--yes` actually deletes. Exit 1 if some deletions fail. |
 
 Exit codes:
 - `0` — OK
@@ -103,6 +105,20 @@ to disk while nobody remembers they exist. This skill tracks them so nothing lea
   (which knows the PID) or the user does the killing; the sentinel just makes sure it
   actually happens and is visible.
 
+## Cleanup Playbook (Layer 5)
+
+When disk is low or a session ends, the skill can find and reclaim space:
+
+- `node guard.mjs plan` — dry-run list of cleanable items (cache dirs such as
+  `node_modules`, `.cache`, `dist`, `build`, `.next`, `__pycache__`, plus log, temp and
+  backup files) with per-item size and total reclaimable.
+- `node guard.mjs clean` — dry-run by default; shows exactly what would be deleted.
+- `node guard.mjs clean --yes` — actually deletes the items.
+
+Always review the plan and confirm with the user before `clean --yes`: deleting build
+output or caches may force a slow rebuild. The skill never auto-cleans without the plan
+being shown.
+
 ## Optional Flags
 
 ```
@@ -129,7 +145,7 @@ node guard.mjs post --suspiciousMB 1000
 | Risk | How it's handled |
 |------|------------------|
 | Log runaway (infinite loop) | Detect large `.log`/`.out` files + flag session growth |
-| Cache/build accumulation | Disk space threshold + baseline comparison |
+| Cache/build accumulation | Disk space threshold + baseline comparison + `plan`/`clean` cleanup playbook |
 | Heavy ops when SSD nearly full | `check`/`pre` gate blocks at < 15% |
 | Unbounded background processes | `track`/`close` process sentinel (Layer 3) + skill rules: timeout, stop watcher/server, cleanup |
 | Repeated project copies | Rule: single working directory, avoid large duplication |

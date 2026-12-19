@@ -61,6 +61,8 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 | `node scripts/guard.mjs track <id> [label]` | Register a long-running process (server, watcher, test loop) when starting it | 0=ok |
 | `node scripts/guard.mjs close <id>` | Mark a tracked process as stopped | 0=ok, 1=unknown id |
 | `node scripts/guard.mjs report` | Full session audit report (console + optional `--out <file>` export) | 0=ok, 2=budget exceeded / disk stop |
+| `node scripts/guard.mjs plan` | List cleanable cache/build/log files + reclaimable size (dry-run) | 0=ok |
+| `node scripts/guard.mjs clean [--yes]` | Delete cleanable files. Dry-run by default; `--yes` executes | 0=ok, 1=some deletions failed |
 
 ### Write Budget (Layer 2)
 
@@ -143,6 +145,23 @@ The JSON schema (used by `--out`):
 }
 ```
 
+## CLEANUP PLAYBOOK (Layer 5)
+
+When disk is low, when the session ends, or when `post` flags large files, the agent can
+offer cleanup:
+
+- `node scripts/guard.mjs plan` — dry-run listing of cleanable items (cache dirs like
+  `node_modules`/`.cache`/`dist`/`build`/`.next`/`__pycache__`, log files, temp/backup
+  files) with per-item size and total reclaimable.
+- `node scripts/guard.mjs clean` — dry-run (default). Shows exactly what would be deleted.
+- `node scripts/guard.mjs clean --yes` — actually deletes the items.
+
+Rules:
+- **Always show the plan first** and get user confirmation before `clean --yes`. Deleting
+  build output or caches can force a slow rebuild.
+- The agent MUST ask the user before running `clean --yes` — this is a destructive action.
+- Never auto-clean without the user seeing the plan.
+
 ## REPORTING FORMAT (agent MUST use after post)
 
 ```
@@ -157,4 +176,4 @@ The JSON schema (used by `--out`):
 
 ## Agent compliance note
 
-This skill is not advisory. The agent MUST execute `guard.mjs pre/post/check` automatically around every heavy-write task, and MUST call `guard.mjs record <bytes> <label>` after each significant write (install, build output, dataset generation, log flush). Failure to do so violates the skill contract.
+This skill is not advisory. The agent MUST execute `guard.mjs pre/post/check` automatically around every heavy-write task, MUST call `guard.mjs record <bytes> <label>` after each significant write (install, build output, dataset generation, log flush), MUST call `guard.mjs track/close` around every long-running process, and MUST run `guard.mjs plan` and ask the user before any `clean --yes`. Failure to do so violates the skill contract.

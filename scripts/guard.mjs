@@ -6,6 +6,7 @@
 import {
   readdirSync, statSync, statfsSync,
   writeFileSync, readFileSync, existsSync, mkdirSync,
+  rmSync, unlinkSync, rmdirSync,
 } from "node:fs";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
@@ -184,6 +185,7 @@ function walk(root) {
       if (e.isSymbolicLink()) continue;
       const p = join(dir, e.name);
       if (e.isDirectory()) {
+        if (SKIP.has(e.name)) continue;
         if (depth < 40) rec(p, depth + 1);
       } else if (e.isFile()) {
         if (count >= cap) { truncated = true; return; }
@@ -363,7 +365,144 @@ function doClose() {
     for (const p of r.remaining) console.log(`  ${p.id}  (${p.label})  opened ${p.at}`);
   }
 }
- 
+
+// ---------- cleanup playbook (Layer 5) ----------
+// Detects cleanable files (cache, build output, old logs) with size estimation.
+// Dry-run by default; --yes to actually delete.
+const CLEAN_PATTERNS = [
+  // Cache directories (entire dirs)
+  { type: "dir", name: "node_modules", pattern: /(^|[\\/])node_modules($|[\\/])/i, desc: "npm/yarn/pnpm cache" },
+  { type: "dir", name: ".cache", pattern: /(^|[\\/])\.cache($|[\\/])/i, desc: "generic cache" },
+  { type: "dir", name: "__pycache__", pattern: /(^|[\\/])__pycache__($|[\\/])/i, desc: "python bytecode cache" },
+  { type: "dir", name: ".pytest_cache", pattern: /(^|[\\/])\.pytest_cache($|[\\/])/i, desc: "pytest cache" },
+  { type: "dir", name: ".mypy_cache", pattern: /(^|[\\/])\.mypy_cache($|[\\/])/i, desc: "mypy cache" },
+  { type: "dir", name: ".ruff_cache", pattern: /(^|[\\/])\.ruff_cache($|[\\/])/i, desc: "ruff cache" },
+  { type: "dir", name: "dist", pattern: /(^|[\\/])dist($|[\\/])/i, desc: "build output (dist)" },
+  { type: "dir", name: "build", pattern: /(^|[\\/])build($|[\\/])/i, desc: "build output (build)" },
+  { type: "dir", name: ".next", pattern: /(^|[\\/])\.next($|[\\/])/i, desc: "Next.js build cache" },
+  { type: "dir", name: ".turbo", pattern: /(^|[\\/])\.turbo($|[\\/])/i, desc: "Turborepo cache" },
+  { type: "dir", name: ".parcel-cache", pattern: /(^|[\\/])\.parcel-cache($|[\\/])/i, desc: "Parcel cache" },
+  { type: "file", name: ".eslintcache", pattern: /(^|[\\/])\.eslintcache$/i, desc: "ESLint cache file" },
+  { type: "dir", name: ".coverage", pattern: /(^|[\\/])\.coverage($|[\\/])/i, desc: "coverage reports" },
+  { type: "dir", name: ".nyc_output", pattern: /(^|[\\/])\.nyc_output($|[\\/])/i, desc: "nyc coverage output" },
+  // Log files (individual files, not dirs)
+  { type: "file", name: "*.log", pattern: /\.(log|out|nohup|dump|trace|err)$/i, desc: "log files" },
+  // Large temp files
+  { type: "file", name: "*.tmp", pattern: /\.(tmp|temp)$/i, desc: "temp files" },
+  { type: "file", name: "*.bak", pattern: /\.(bak|backup)$/i, desc: "backup files" },
+];
+
+function calcDirSize(dir) {
+  let total = 0;
+  try {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) {
+        total += calcDirSize(p);
+      } else if (e.isFile()) {
+        try { total += statSync(p).size; } catch {}
+      }
+    }
+  } catch {}
+  return total;
+}
+
+function findCleanable() {
+  const results = [];
+  function rec(dir) {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch { return; }
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
+      const p = join(dir, e.name);
+      const rel = relative(ROOT, p);
+      if (e.isDirectory()) {
+        let matched = false;
+        for (const pattern of CLEAN_PATTERNS) {
+          if (pattern.type === "dir" && pattern.pattern.test(rel)) {
+            const size = calcDirSize(p);
+            results.push({ path: rel, type: "dir", name: pattern.name, desc: pattern.desc, bytes: size });
+            matched = true;
+            break;
+          }
+        }
+        if (!matched && !SKIP.has(e.name)) rec(p);
+      } else if (e.isFile()) {
+        for (const pattern of CLEAN_PATTERNS) {
+          if (pattern.type === "file" && pattern.pattern.test(e.name)) {
+            let s = 0;
+            try { s = statSync(p).size; } catch {}
+            results.push({ path: rel, type: "file", name: pattern.name, desc: pattern.desc, bytes: s });
+            break;
+          }
+        }
+      }
+    }
+  }
+  rec(ROOT);
+  return results;
+}
+
+function doPlan() {
+  const items = findCleanable();
+  if (items.length === 0) {
+    console.log("no cleanable items found");
+    return;
+  }
+  let total = 0;
+  console.log("cleanable items (dry-run):");
+  for (const it of items) {
+    console.log(`  ${fmt(it.bytes).padStart(10)}  ${it.path}  [${it.desc}]`);
+    total += it.bytes;
+  }
+  console.log(`\nTotal reclaimable: ${fmt(total)} (${items.length} item(s))`);
+  console.log("\nRun: node guard.mjs clean --yes  to actually delete");
+}
+
+function doClean() {
+  const dryRun = !flags.yes;
+  const items = findCleanable();
+  if (items.length === 0) {
+    console.log("no cleanable items found");
+    return;
+  }
+  let total = 0, deleted = 0, failed = 0;
+  console.log(`${dryRun ? "[DRY-RUN] " : ""}cleaning...`);
+  for (const it of items) {
+    const full = join(ROOT, it.path);
+    try {
+      if (dryRun) {
+        total += it.bytes;
+        console.log(`  ${fmt(it.bytes).padStart(10)}  ${it.path}  [would delete]`);
+        deleted++;
+      } else if (it.type === "dir") {
+        rmSync(full, { recursive: true, force: true });
+        total += it.bytes;
+        console.log(`  ${fmt(it.bytes).padStart(10)}  ${it.path}  [deleted]`);
+        deleted++;
+      } else {
+        unlinkSync(full);
+        total += it.bytes;
+        console.log(`  ${fmt(it.bytes).padStart(10)}  ${it.path}  [deleted]`);
+        deleted++;
+      }
+    } catch (e) {
+      failed++;
+      console.log(`  ${fmt(it.bytes).padStart(10)}  ${it.path}  [ERROR: ${e.message}]`);
+    }
+  }
+  if (dryRun) {
+    console.log(`\nDRY-RUN complete. Would reclaim: ${fmt(total)} (${deleted} item(s))`);
+    console.log("Run with --yes to execute.");
+  } else {
+    console.log(`\nClean complete. Reclaimed: ${fmt(total)} (${deleted} item(s), ${failed} failed)`);
+    if (failed > 0) process.exitCode = 1;
+  }
+}
+
 // ---------- session auditor (Layer 4) ----------
 // Aggregates all state (disk, baseline, budget, walk) into a single report.
   // Output: console + optional file export via --out <path>.
@@ -451,9 +590,11 @@ switch (cmd) {
   case "track": doTrack(); break;
   case "close": doClose(); break;
   case "report": doReport(); break;
+  case "plan": doPlan(); break;
+  case "clean": doClean(); break;
   case "scan": doScan(); break;
   case "check": case "default": doCheck(); break;
   default:
-    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|reset|track|close|report|scan> [--dir <path>] [--task build|install|log|data|test] [--budgetMB <n>] [--out <file>] [--warnGB 20] [--stopGB 15]`);
+    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|reset|track|close|report|plan|clean|scan> [--dir <path>] [--task build|install|log|data|test] [--budgetMB <n>] [--out <file>] [--warnGB 20] [--stopGB 15]`);
     process.exitCode = 1;
 }
