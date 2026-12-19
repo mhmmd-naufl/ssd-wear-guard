@@ -55,6 +55,8 @@ If the agent follows `SKILL.md`, the two commands above are **automatically exec
 | `check` | Quick gate: only check disk space vs thresholds. |
 | `scan` | One-off: list largest files + large log/data files in working directory. |
 | `record <bytes> <label>` | (Layer 2) Record write event to session log. Use after each significant write (install, build, generate dataset). Exit 2 if task-type budget exceeded. |
+| `reset` | (Layer 2) Clear recorded writes for the current task type so the budget counter restarts from zero. |
+| `report` | (Layer 4) Full session audit: disk, baseline vs now, growth, write budget with per-event breakdown, large files, top files. `--out <file>` also exports JSON. Exit 2 if budget exceeded or disk at stop. |
 
 Exit codes:
 - `0` — OK
@@ -76,10 +78,13 @@ This skill tracks cumulative write volume per session against a per-task-type bu
 
 - Set task type: flag `--task <name>` (build|install|log|data|test|default).
   If not set, auto-inferred from folder markers (`dist`/`build`/`node_modules` → build).
+- Override the budget for a single run with `--budgetMB <n>` (not tied to task type).
 - After each significant write, the agent **MUST** call:
   `node guard.mjs record <bytes> <label>`
 - `post` automatically shows budget status. If exceeded → exit 2, agent stops and reports.
-- State stored in tmpdir as `ssd-guard-budget-<hash>.json` (reset when tmpdir is cleared).
+- **Carry-over**: state persists in tmpdir across sessions. `pre` shows any leftover budget from a previous session with the same task type and recommends `reset` before proceeding.
+- **Reset**: `node guard.mjs reset` clears the write counter (use when starting a new session or project).
+- State stored in tmpdir as `ssd-guard-budget-<hash>.json` (one file per ROOT + task type).
 
 ## Optional Flags
 
@@ -92,6 +97,7 @@ This skill tracks cumulative write volume per session against a per-task-type bu
 --maxFiles <n>      scan cap (default 200000)
 --skip "a,b,c"      dirs to skip (default: node_modules,.git,dist,build,.next,__pycache__,.venv,.cache)
 --task <name>       task type for budget (default: auto from folder: build|install|log|data|test|default)
+--budgetMB <n>      override budget for this run (default: per-task-type budget)
 ```
 
 Examples:

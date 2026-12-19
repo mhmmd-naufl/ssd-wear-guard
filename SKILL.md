@@ -55,6 +55,8 @@ This skill installs mandatory guardrails. The agent MUST follow these rules AUTO
 | `node scripts/guard.mjs check` | Quick gate anytime | 0=ok, 1=warn, 2=block |
 | `node scripts/guard.mjs scan` | One-off inspection | 0=ok |
 | `node scripts/guard.mjs record <bytes> <label>` | After each significant write | 0=ok, 2=budget exceeded |
+| `node scripts/guard.mjs reset` | Clear recorded writes for current task (new session) | 0=ok |
+| `node scripts/guard.mjs report` | Full session audit report (console + optional `--out <file>` export) | 0=ok, 2=budget exceeded / disk stop |
 
 ### Write Budget (Layer 2)
 
@@ -71,19 +73,53 @@ Each session tracks cumulative write volume against a per-task-type budget:
 
 - **Record writes**: after each significant write, run `node scripts/guard.mjs record <bytes> <label>`
 - **Budget check**: `post` automatically includes budget status; if exceeded → exit 2
+- **Budget override**: `--budgetMB <n>` sets the budget for the current invocation, regardless of task type
 - **State file**: `ssd-guard-budget-<hash>.json` in tmpdir, one per (ROOT + task type) pair
-- **Budget resets** when tmpdir is cleared or when task type changes
+- **Start fresh**: `node scripts/guard.mjs reset` clears recorded writes so the budget counter restarts (state persists in tmpdir across sessions otherwise)
+- **Carry-over detection**: `pre` shows leftover budget from a previous session with the same task type and recommends `reset`
 
 ## CONFIGURATION (agent may pass flags)
 
 - `--dir <path>` — working directory (default: cwd)
 - `--task <name>` — task type for write budget tracking (default: auto-inferred, fallback `default`)
+- `--budgetMB <n>` — override the write budget for this invocation (default: per-task-type budget)
 - `--warnGB <n>` — warn threshold GB (default 20)
 - `--stopGB <n>` — stop threshold GB (default 15)
 - `--bigFileMB <n>` — flag individual log/data files ≥ MB (default 100)
 - `--suspiciousMB <n>` — flag session growth ≥ MB (default 500)
 - `--maxFiles <n>` — scan cap (default 200000)
 - `--skip "a,b,c"` — dirs to skip (default: node_modules,.git,dist,build,.next,__pycache__,.venv,.cache)
+- `--out <path>` — export the `report` output to a JSON file (Layer 4)
+
+## SESSION AUDITOR (Layer 4)
+
+Run `node scripts/guard.mjs report` at the end of a heavy-write session (or instead of `post`
+when you want a structured artifact):
+
+- Prints a full audit: disk status, baseline vs now, session growth, write budget with per-event
+  breakdown, large log/data files, and top files by size.
+- `--out <path>` also writes the same data as JSON (machine-readable) next to the console report.
+- Exit 2 if the write budget is exceeded or the disk is at stop status — so `report` is safe to
+  use as a final gate.
+
+The JSON schema (used by `--out`):
+```json
+{
+  "generatedAt": "ISO timestamp",
+  "root": "working directory",
+  "disk":   { "freeGB": 0, "totalGB": 0, "status": "ok|warn|stop" },
+  "baseline": { "totalBytes": 0, "at": "ISO" } | null,
+  "now":    { "totalBytes": 0, "fileCount": 0, "truncated": false },
+  "growthBytes": 0,
+  "writeBudget": {
+    "task": "default", "usedMB": 0, "budgetMB": 0, "over": false,
+    "startedAt": "ISO|null",
+    "writes": [ { "bytes": 0, "label": "str", "at": "ISO" } ]
+  },
+  "largeFiles": [ { "path": "str", "bytes": 0 } ],
+  "topFiles":   [ { "path": "str", "bytes": 0 } ]
+}
+```
 
 ## REPORTING FORMAT (agent MUST use after post)
 

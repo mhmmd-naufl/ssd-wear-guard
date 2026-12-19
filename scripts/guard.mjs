@@ -57,7 +57,7 @@ function parseFlags(argv) {
 }
 function numFlags(f) {
   const out = {};
-  for (const k of ["warnGB", "stopGB", "bigFileMB", "suspiciousMB", "maxFiles"])
+  for (const k of ["warnGB", "stopGB", "bigFileMB", "suspiciousMB", "maxFiles", "budgetMB"])
     if (f[k] !== undefined) out[k] = Number(f[k]);
   if (f.skip !== undefined) out.skip = String(f.skip);
   if (f.dir !== undefined) out.dir = String(f.dir);
@@ -74,49 +74,70 @@ function taskType() {
     if (existsSync(join(ROOT, marker))) return "build";
   return "default";
 }
-function budgetMBFor(task) {
+// Budget for task: override via --budgetMB, else default per task type.
+function budgetFor(task) {
+  if (cfg.budgetMB !== undefined) return cfg.budgetMB;
   return BUDGET_DEFAULTS[task] ?? BUDGET_DEFAULTS.default;
 }
-function budgetPath() {
-  const h = createHash("sha1").update(ROOT + "::" + taskType()).digest("hex").slice(0, 8);
+function budgetPath(task) {
+  const h = createHash("sha1").update(ROOT + "::" + task).digest("hex").slice(0, 8);
   return join(tmpdir(), `ssd-guard-budget-${h}.json`);
 }
-function loadBudgetState() {
+function loadBudgetState(task) {
   try {
-    return JSON.parse(readFileSync(budgetPath(), "utf8"));
+    return JSON.parse(readFileSync(budgetPath(task), "utf8"));
   } catch {
-    return { taskType: taskType(), writes: [] };
+    return { task: task || taskType(), budgetMB: null, writes: [], startedAt: null };
   }
 }
 function saveBudgetState(st) {
-  writeFileSync(budgetPath(), JSON.stringify(st, null, 2));
+  const task = st.task || taskType();
+  st.task = task;
+  if (!st.startedAt) st.startedAt = new Date().toISOString();
+  writeFileSync(budgetPath(task), JSON.stringify(st, null, 2));
 }
 // Record a write event. Call after each significant write:
 //   `node guard.mjs record <bytes> <label>`
 function recordWrite(bytes, label) {
-  const st = loadBudgetState();
+  const task = taskType();
+  const st = loadBudgetState(task);
+  st.task = task;
+  if (!st.budgetMB) st.budgetMB = budgetFor(task);
   st.writes.push({ bytes, label, at: new Date().toISOString() });
   if (st.writes.length > 200) st.writes.splice(0, st.writes.length - 200);
   saveBudgetState(st);
   const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
-  const budget = budgetMBFor(st.taskType || taskType());
+  const budget = st.budgetMB;
   if (used > budget)
-    console.log(`BUDGET EXCEEDED: ${used.toFixed(1)} MB / ${budget} MB (${st.taskType})`);
+    console.log(`BUDGET EXCEEDED: ${used.toFixed(1)} MB / ${budget} MB (${task})`);
   return st;
 }
-// Check budget without recording. Returns { taskType, usedMB, budgetMB, over, writes }
+// Check budget without recording. Returns { task, usedMB, budgetMB, over, writes, startedAt }
 function checkBudget() {
-  const st = loadBudgetState();
-  const task = st.taskType || taskType();
-  const budget = budgetMBFor(task);
+  const task = taskType();
+  const st = loadBudgetState(task);
   const usedMB = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
+  const budget = st.budgetMB ?? budgetFor(task);
   return {
-    taskType: task,
+    task,
     usedMB: +usedMB.toFixed(2),
     budgetMB: budget,
     over: usedMB > budget,
     writes: st.writes,
+    startedAt: st.startedAt || null,
   };
+}
+// Reset budget state for the given task (all tasks if none).
+function resetBudget() {
+  const task = taskType();
+  const p = budgetPath(task);
+  if (existsSync(p)) {
+    // Use unlink via writeFileSync with empty state instead of importing unlinkSync
+    writeFileSync(p, JSON.stringify({ task, budgetMB: null, writes: [], startedAt: null, at: new Date().toISOString() }, null, 2));
+    console.log(`budget reset for task "${task}" in ${ROOT}`);
+  } else {
+    console.log(`no budget state found for task "${task}" in ${ROOT} (nothing to reset)`);
+  }
 }
 
 // ---------- disk ----------
@@ -207,6 +228,12 @@ function doPre() {
   console.log(`baseline: ${w.count} files, ${fmt(w.total)} total in ${ROOT}`);
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
   for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
+  // Show leftover budget from prior session (if any)
+  const b = checkBudget();
+  if (b.writes.length > 0) {
+    console.log(`note: carry-over budget (${b.task}): ${b.usedMB} / ${b.budgetMB} MB recorded previously — run \`reset\` to start fresh`);
+    if (b.over) console.log("note: carry-over budget EXCEEDED — recommend reset before proceeding");
+  }
 }
 
 function doPost() {
@@ -223,7 +250,7 @@ function doPost() {
   if (suspicious) console.log("WARNING: large write spike - review before continuing.");
   // Budget report (Layer 2)
   if (budget.writes.length > 0) {
-    console.log(`write budget (${budget.taskType}): ${budget.usedMB} MB / ${budget.budgetMB} MB`);
+    console.log(`write budget (${budget.task}): ${budget.usedMB} MB / ${budget.budgetMB} MB`);
     for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
     if (budget.over) console.log("BUDGET EXCEEDED: stop and report to user before continuing.");
   } else {
@@ -251,7 +278,7 @@ function doRecord() {
   const label = argv[2] || "unlabeled";
   const st = recordWrite(bytes, label);
   const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
-  const budget = budgetMBFor(st.taskType || taskType());
+  const budget = st.budgetMB;
   console.log(`recorded: ${fmt(bytes)} (${label})  session total ${used.toFixed(1)} / ${budget} MB`);
   if (used > budget) {
     console.log("BUDGET EXCEEDED.");
@@ -259,13 +286,91 @@ function doRecord() {
   }
 }
 
+function doReset() {
+  resetBudget();
+}
+
+// ---------- session auditor (Layer 4) ----------
+// Aggregates all state (disk, baseline, budget, walk) into a single report.
+// Output: console + optional file export via --out <path>.
+function buildAuditReport() {
+  const d = disk();
+  const w = walk(ROOT);
+  let base = null;
+  try { base = JSON.parse(readFileSync(basePath(), "utf8")); } catch {}
+  const growth = base ? w.total - base.total : 0;
+  const budget = checkBudget();
+  const report = {
+    generatedAt: new Date().toISOString(),
+    root: ROOT,
+    disk: { freeGB: d.freeGB, totalGB: d.totalGB, status: d.status },
+    baseline: base ? { totalBytes: base.total, at: base.at } : null,
+    now: { totalBytes: w.total, fileCount: w.count, truncated: w.truncated },
+    growthBytes: growth,
+    writeBudget: {
+      task: budget.task,
+      usedMB: budget.usedMB,
+      budgetMB: budget.budgetMB,
+      over: budget.over,
+      startedAt: budget.startedAt,
+      writes: budget.writes.map(w2 => ({ bytes: w2.bytes, label: w2.label, at: w2.at })),
+    },
+    largeFiles: w.big.map(f => ({ path: f.p, bytes: f.s })),
+    topFiles: w.top.map(f => ({ path: f.p, bytes: f.s })),
+  };
+  return report;
+}
+
+function printAuditReport(report) {
+  console.log("## SSD Wear Guard Report");
+  console.log(`- Generated: ${report.generatedAt}`);
+  console.log(`- Working dir: ${report.root}`);
+  console.log(`- Disk free: ${report.disk.freeGB} GB / ${report.disk.totalGB} GB  [${report.disk.status}]`);
+  if (report.baseline)
+    console.log(`- Baseline: ${fmt(report.baseline.totalBytes)} captured at ${report.baseline.at}`);
+  console.log(`- Now: ${fmt(report.now.totalBytes)} total, ${report.now.fileCount} files${report.now.truncated ? " (capped)" : ""}`);
+  console.log(`- Growth this session: ${fmt(report.growthBytes)}`);
+  const b = report.writeBudget;
+  if (b.writes.length > 0) {
+    console.log(`- Write budget (${b.task}): ${b.usedMB} MB / ${b.budgetMB} MB  [${b.over ? "EXCEEDED" : "OK"}]`);
+    for (const wr of b.writes)
+      console.log(`  - ${fmt(wr.bytes)}  ${wr.label}  (${wr.at})`);
+  }
+  if (report.largeFiles.length) {
+    console.log(`- Large log/data files:`);
+    for (const f of report.largeFiles)
+      console.log(`  ${fmt(f.bytes).padStart(9)}  ${f.path}`);
+  }
+  if (report.topFiles.length) {
+    console.log(`- Top files:`);
+    for (const f of report.topFiles.slice(0, 10))
+      console.log(`  ${fmt(f.bytes).padStart(9)}  ${f.path}`);
+  }
+}
+
+function doReport() {
+  const report = buildAuditReport();
+  printAuditReport(report);
+  // Optional file export
+  const out = flags.out ? String(flags.out) : null;
+  if (out) {
+    writeFileSync(out, JSON.stringify(report, null, 2));
+    console.log(`\nreport exported to ${out}`);
+  }
+  // Exit 2 if budget exceeded or disk at stop
+  if (report.writeBudget.over || report.disk.status === "stop")
+    process.exitCode = 2;
+}
+
 switch (cmd) {
   case "pre": doPre(); break;
   case "post": doPost(); break;
   case "record": doRecord(); break;
+  case "reset": doReset(); break;
+  case "report": doReport(); break;
   case "scan": doScan(); break;
   case "check": case "default": doCheck(); break;
   default:
-    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|scan> [--dir <path>] [--task build|install|log|data|test] [--warnGB 20] [--stopGB 15]`);
+    console.log(`unknown command "${cmd}"\nusage: node guard.mjs <check|pre|post|record|reset|report|scan> [--dir <path>] [--task build|install|log|data|test] [--budgetMB <n>] [--out <file>] [--warnGB 20] [--stopGB 15]`);
     process.exitCode = 1;
 }
