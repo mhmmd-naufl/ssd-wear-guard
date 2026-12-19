@@ -5,10 +5,10 @@
  
 import {
   readdirSync, statSync, statfsSync,
-  writeFileSync, readFileSync, existsSync, mkdirSync,
-  rmSync, unlinkSync, rmdirSync,
+  writeFileSync, readFileSync, existsSync,
+  rmSync, unlinkSync,
 } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
  
@@ -66,7 +66,7 @@ function numFlags(f) {
   if (f.task !== undefined) out.task = String(f.task);
   return out;
 }
-const ROOT = flags.dir ? String(flags.dir) : process.cwd();
+const ROOT = resolve(flags.dir ? String(flags.dir) : process.cwd());
 
 // Positional arguments (everything not consumed as a --flag or its value).
 const VALUE_FLAGS = new Set([
@@ -86,63 +86,115 @@ function positionals(argv) {
 const args = positionals(argv);
  
 // ---------- write budget (Layer 2) ----------
-// Task type: via --task flag, or inferred from markers in ROOT.
-function taskType() {
-  if (flags.task) return String(flags.task);
+// Active task sticks per working directory until a new `pre` starts a fresh
+// session or `reset` clears it, so record/post/report stay on the same budget.
+const MAX_WRITE_EVENTS = 200; // per-event detail cap; usedMB stays cumulative
+
+function rootHash() {
+  return createHash("sha1").update(ROOT).digest("hex").slice(0, 8);
+}
+function activeTaskPath() {
+  return join(tmpdir(), `ssd-guard-active-${rootHash()}.json`);
+}
+function readActiveTask() {
+  try {
+    const t = JSON.parse(readFileSync(activeTaskPath(), "utf8")).task;
+    return BUDGET_DEFAULTS[t] !== undefined ? t : null;
+  } catch { return null; }
+}
+function setActiveTask(task) {
+  try { writeFileSync(activeTaskPath(), JSON.stringify({ task }, null, 2)); } catch {}
+}
+function clearActiveTask() {
+  try { rmSync(activeTaskPath(), { force: true }); } catch {}
+}
+function inferTask() {
   for (const marker of ["dist", "build", "node_modules"])
     if (existsSync(join(ROOT, marker))) return "build";
   return "default";
 }
- 
+function taskType({ fresh = false } = {}) {
+  if (flags.task) {
+    const t = String(flags.task);
+    setActiveTask(t);
+    return t;
+  }
+  if (!fresh) {
+    const active = readActiveTask();
+    if (active) return active;
+  }
+  const inferred = inferTask();
+  setActiveTask(inferred);
+  return inferred;
+}
+
 function budgetFor(task) {
-  if (cfg.budgetMB !== undefined) return cfg.budgetMB;
   return BUDGET_DEFAULTS[task] ?? BUDGET_DEFAULTS.default;
 }
- 
 function budgetPath(task) {
-  const h = createHash("sha1").update(ROOT + "::" + task).digest("hex").slice(0, 8);
-  return join(tmpdir(), `ssd-guard-budget-${h}.json`);
+  return join(tmpdir(), `ssd-guard-budget-${rootHash()}-${task}.json`);
 }
- 
+function listBudgetTasks() {
+  const prefix = `ssd-guard-budget-${rootHash()}-`;
+  const tasks = [];
+  let files = [];
+  try { files = readdirSync(tmpdir()); } catch { return tasks; }
+  for (const f of files) {
+    if (!f.startsWith(prefix) || !f.endsWith(".json")) continue;
+    const task = f.slice(prefix.length, -".json".length);
+    if (BUDGET_DEFAULTS[task] !== undefined) tasks.push(task);
+  }
+  return tasks;
+}
+function sumWrites(writes) {
+  return (writes || []).reduce((s, w) => s + Number(w.bytes || 0), 0);
+}
 function loadBudgetState(task) {
   try {
-    return JSON.parse(readFileSync(budgetPath(task), "utf8"));
+    const st = JSON.parse(readFileSync(budgetPath(task), "utf8"));
+    if (!Array.isArray(st.writes)) st.writes = [];
+    if (!Number.isFinite(st.totalBytes)) st.totalBytes = sumWrites(st.writes);
+    return st;
   } catch {
-    return { task: task || taskType(), budgetMB: null, writes: [], startedAt: null };
+    return { task, budgetMB: null, totalBytes: 0, writes: [], startedAt: null };
   }
 }
- 
 function saveBudgetState(st) {
   const task = st.task || taskType();
   st.task = task;
   if (!st.startedAt) st.startedAt = new Date().toISOString();
   writeFileSync(budgetPath(task), JSON.stringify(st, null, 2));
 }
- 
+function effectiveBudget(task, st) {
+  if (cfg.budgetMB !== undefined) return cfg.budgetMB;
+  return st?.budgetMB ?? budgetFor(task);
+}
+
 // Record a write event. Call after each significant write:
-  //   `node guard.mjs record <bytes> <label>`
+//   `node guard.mjs record <bytes> <label>`
 function recordWrite(bytes, label) {
   const task = taskType();
   const st = loadBudgetState(task);
   st.task = task;
-  if (cfg.budgetMB !== undefined) st.budgetMB = cfg.budgetMB;
-  else if (!st.budgetMB) st.budgetMB = budgetFor(task);
+  if (!st.budgetMB) st.budgetMB = budgetFor(task);
+  st.totalBytes = Number(st.totalBytes) + bytes;
   st.writes.push({ bytes, label, at: new Date().toISOString() });
-  if (st.writes.length > 200) st.writes.splice(0, st.writes.length - 200);
+  if (st.writes.length > MAX_WRITE_EVENTS)
+    st.writes.splice(0, st.writes.length - MAX_WRITE_EVENTS);
   saveBudgetState(st);
-  const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
-  const budget = st.budgetMB;
+  const used = st.totalBytes / 1e6;
+  const budget = effectiveBudget(task, st);
   if (used > budget)
     console.log(`BUDGET EXCEEDED: ${used.toFixed(1)} MB / ${budget} MB (${task})`);
-  return st;
+  return { ...st, budgetUsed: budget };
 }
- 
+
 // Check budget without recording. Returns { task, usedMB, budgetMB, over, writes, startedAt }
 function checkBudget() {
   const task = taskType();
   const st = loadBudgetState(task);
-  const usedMB = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
-  const budget = cfg.budgetMB !== undefined ? cfg.budgetMB : (st.budgetMB ?? budgetFor(task));
+  const usedMB = (Number(st.totalBytes) || 0) / 1e6;
+  const budget = effectiveBudget(task, st);
   return {
     task,
     usedMB: +usedMB.toFixed(2),
@@ -152,17 +204,28 @@ function checkBudget() {
     startedAt: st.startedAt || null,
   };
 }
- 
-// Reset budget state for the given task (all tasks if none).
+
+// Reset budget state: one task when --task is given, otherwise every task
+// recorded for this working directory.
 function resetBudget() {
-  const task = taskType();
-  const p = budgetPath(task);
-  if (existsSync(p)) {
-    writeFileSync(p, JSON.stringify({ task, budgetMB: null, writes: [], startedAt: null, at: new Date().toISOString() }, null, 2));
-    console.log(`budget reset for task "${task}" in ${ROOT}`);
-  } else {
-    console.log(`no budget state found for task "${task}" in ${ROOT} (nothing to reset)`);
+  const explicit = flags.task ? String(flags.task) : null;
+  const tasks = explicit ? [explicit] : listBudgetTasks();
+  if (tasks.length === 0) {
+    console.log(`no budget state found in ${ROOT} (nothing to reset)`);
+    clearActiveTask();
+    return;
   }
+  let reset = 0;
+  for (const task of tasks) {
+    const p = budgetPath(task);
+    if (existsSync(p)) {
+      rmSync(p, { force: true });
+      reset++;
+      console.log(`budget reset for task "${task}" in ${ROOT}`);
+    }
+  }
+  if (reset === 0) console.log(`no budget state found in ${ROOT} (nothing to reset)`);
+  if (!explicit || readActiveTask() === explicit) clearActiveTask();
 }
  
 // ---------- disk ----------
@@ -186,7 +249,7 @@ function diskLine() {
  
 // ---------- walk ----------
 function walk(root) {
-  let total = 0, count = 0, truncated = false;
+  let total = 0, count = 0, truncated = false, depthCut = false;
   const top = [];
   const big = [];
   const cap = Number(cfg.maxFiles);
@@ -205,6 +268,7 @@ function walk(root) {
       if (e.isDirectory()) {
         if (SKIP.has(e.name)) continue;
         if (depth < 40) rec(p, depth + 1);
+        else depthCut = true;
       } else if (e.isFile()) {
         if (count >= cap) { truncated = true; return; }
         let s = 0;
@@ -218,7 +282,7 @@ function walk(root) {
     }
   }
   rec(root, 0);
-  return { total, count, truncated, top, big };
+  return { total, count, truncated, depthCut, top, big };
 }
  
 // ---------- baseline ----------
@@ -287,7 +351,10 @@ function doPre() {
   console.log(diskLine());
   console.log(`baseline: ${w.count} files, ${fmt(w.total)} total in ${ROOT}`);
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
+  if (w.depthCut) console.log("note: directory depth cap (40) reached — deeper folders were skipped");
   for (const f of w.big) console.log(`large log/data: ${fmt(f.s)}  ${f.p}`);
+  // New session: ignore a stale active task unless --task was passed explicitly
+  taskType({ fresh: true });
   // Show leftover budget from prior session (if any)
   const b = checkBudget();
   if (b.writes.length > 0) {
@@ -309,6 +376,7 @@ function doPost() {
   console.log(diskLine());
   console.log(`now: ${w.count} files, ${fmt(w.total)} total`);
   if (base) console.log(`growth this session: ${fmt(growth)} (baseline ${fmt(base.total)})`);
+  else console.log("note: no baseline captured — run `pre` before the task to measure growth");
   if (suspicious) console.log("WARNING: large write spike - review before continuing.");
   // Budget report (Layer 2)
   if (budget.writes.length > 0) {
@@ -325,13 +393,15 @@ function doPost() {
     console.log("close them with: node guard.mjs close <id>");
   }
   if (w.truncated) console.log(`note: scan capped at ${cfg.maxFiles} files`);
-  process.exitCode = (suspicious || budget.over || procs.length > 0 || d.status === "warn") ? 1 : 0;
+  if (w.depthCut) console.log("note: directory depth cap (40) reached — deeper folders were skipped");
+  process.exitCode = (!base || suspicious || budget.over || procs.length > 0 || d.status === "warn") ? 1 : 0;
   if (budget.over || d.status === "stop") process.exitCode = 2;
 }
  
 function doScan() {
   const w = walk(ROOT);
-  console.log(`scan ${ROOT}: ${w.count} files, ${fmt(w.total)} total${w.truncated ? " (capped)" : ""}`);
+  console.log(`scan ${ROOT}: ${w.count} files, ${fmt(w.total)} total${w.truncated ? " (capped)" : ""}${w.depthCut ? " (depth cap)" : ""}`);
+  if (w.depthCut) console.log("note: directory depth cap (40) reached — deeper folders were skipped");
   console.log("\ntop files:");
   for (const f of w.top) console.log(`  ${fmt(f.s).padStart(9)}  ${f.p}`);
   if (w.big.length) {
@@ -350,8 +420,8 @@ function doRecord() {
     return;
   }
   const st = recordWrite(bytes, label);
-  const used = st.writes.reduce((s, w) => s + w.bytes, 0) / 1e6;
-  const budget = st.budgetMB;
+  const used = (Number(st.totalBytes) || 0) / 1e6;
+  const budget = st.budgetUsed;
   console.log(`recorded: ${fmt(bytes)} (${label})  session total ${used.toFixed(1)} / ${budget} MB`);
   if (used > budget) {
     console.log("BUDGET EXCEEDED.");
@@ -545,7 +615,7 @@ function doClean() {
       root: ROOT,
       disk: { freeGB: d.freeGB, totalGB: d.totalGB, status: d.status },
       baseline: base ? { totalBytes: base.total, at: base.at } : null,
-      now: { totalBytes: w.total, fileCount: w.count, truncated: w.truncated },
+      now: { totalBytes: w.total, fileCount: w.count, truncated: w.truncated, depthCapped: w.depthCut },
       growthBytes: growth,
       writeBudget: {
         task: budget.task,
@@ -569,7 +639,8 @@ function doClean() {
     console.log(`- Disk free: ${report.disk.freeGB} GB / ${report.disk.totalGB} GB  [${report.disk.status}]`);
     if (report.baseline)
       console.log(`- Baseline: ${fmt(report.baseline.totalBytes)} captured at ${report.baseline.at}`);
-    console.log(`- Now: ${fmt(report.now.totalBytes)} total, ${report.now.fileCount} files${report.now.truncated ? " (capped)" : ""}`);
+    console.log(`- Now: ${fmt(report.now.totalBytes)} total, ${report.now.fileCount} files${report.now.truncated ? " (capped)" : ""}${report.now.depthCapped ? " (depth cap)" : ""}`);
+    if (report.now.depthCapped) console.log("  note: directory depth cap (40) reached — deeper folders were skipped");
     console.log(`- Growth this session: ${fmt(report.growthBytes)}`);
     const b = report.writeBudget;
     if (b.writes.length > 0) {
@@ -597,19 +668,65 @@ function doClean() {
   function doReport() {
     const report = buildAuditReport();
     printAuditReport(report);
+    // Exit 2 if budget exceeded or disk at stop; exit 1 on warn/open processes/export error
+    let code = 0;
+    if (report.writeBudget.over || report.disk.status === "stop") code = 2;
+    else if (report.openProcesses.length > 0 || report.disk.status === "warn") code = 1;
     // Optional file export
     const out = flags.out ? String(flags.out) : null;
     if (out) {
-      writeFileSync(out, JSON.stringify(report, null, 2));
-      console.log(`\nreport exported to ${out}`);
+      try {
+        writeFileSync(out, JSON.stringify(report, null, 2));
+        console.log(`\nreport exported to ${out}`);
+      } catch (e) {
+        console.error(`ERROR: cannot write report to ${out}: ${e.message}`);
+        if (code === 0) code = 1;
+      }
     }
-    // Exit 2 if budget exceeded or disk at stop; exit 1 if tracked processes remain open
-    if (report.writeBudget.over || report.disk.status === "stop")
-      process.exitCode = 2;
-    else if (report.openProcesses.length > 0)
-      process.exitCode = 1;
+    process.exitCode = code;
 }
- 
+
+// ---------- CLI validation ----------
+function fail(msg) {
+  console.error(`ERROR: ${msg}`);
+  process.exit(1);
+}
+function validateCli() {
+  const KNOWN = new Set([...VALUE_FLAGS, "yes"]);
+  for (const k of Object.keys(flags)) {
+    if (!KNOWN.has(k)) fail(`unknown flag --${k}`);
+  }
+  const NUMERIC = {
+    warnGB: { min: 0, exclusive: false, integer: false },
+    stopGB: { min: 0, exclusive: false, integer: false },
+    bigFileMB: { min: 0, exclusive: false, integer: false },
+    suspiciousMB: { min: 0, exclusive: false, integer: false },
+    maxFiles: { min: 1, exclusive: false, integer: true },
+    budgetMB: { min: 0, exclusive: true, integer: false },
+  };
+  for (const [k, rule] of Object.entries(NUMERIC)) {
+    if (flags[k] === undefined) continue;
+    if (flags[k] === true) fail(`--${k} requires a value`);
+    const n = Number(flags[k]);
+    if (!Number.isFinite(n)) fail(`--${k} must be a number, got "${flags[k]}"`);
+    if (rule.integer && !Number.isInteger(n)) fail(`--${k} must be an integer, got "${flags[k]}"`);
+    const tooSmall = rule.exclusive ? n <= rule.min : n < rule.min;
+    if (tooSmall) fail(`--${k} must be ${rule.exclusive ? ">" : ">="} ${rule.min}, got "${flags[k]}"`);
+  }
+  for (const k of ["task", "skip", "out"]) {
+    if (flags[k] === true) fail(`--${k} requires a value`);
+  }
+  if (flags.dir === true) fail("--dir requires a path");
+  if (flags.task !== undefined && flags.task !== true &&
+      BUDGET_DEFAULTS[String(flags.task)] === undefined) {
+    fail(`unknown --task "${flags.task}" (expected: ${Object.keys(BUDGET_DEFAULTS).join("|")})`);
+  }
+  let rootOk = false;
+  try { rootOk = existsSync(ROOT) && statSync(ROOT).isDirectory(); } catch {}
+  if (!rootOk) fail(`working directory not found or not a directory: ${ROOT}`);
+}
+validateCli();
+
 switch (cmd) {
   case "pre": doPre(); break;
   case "post": doPost(); break;

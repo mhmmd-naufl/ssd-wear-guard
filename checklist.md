@@ -7,6 +7,7 @@ Use this checklist when an AI agent is about to do file-writing work, builds, te
 - [ ] I know the working directory.
 - [ ] I know whether the task will create large files.
 - [ ] Run `node guard.mjs pre` (or `check` for a quick gate) — free space is above the stop threshold (default 15 GB), baseline captured.
+- [ ] If `pre` reports a carry-over budget from a previous session, run `node guard.mjs reset` (or `reset --task <name>`) before writing.
 - [ ] If `check` or `pre` exits 2: I stopped, warned the user, and asked before continuing.
 - [ ] I confirmed whether cleanup is allowed.
 - [ ] I confirmed whether long-running processes are needed.

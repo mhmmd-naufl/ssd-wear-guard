@@ -37,6 +37,7 @@ when disk is low   →  plan → (user confirms) → clean --yes
 - [Flags](#flags)
 - [State Files](#state-files)
 - [Repository Structure](#repository-structure)
+- [Testing](#testing)
 - [Risks Handled](#risks-handled)
 - [Limitations](#limitations)
 
@@ -130,14 +131,14 @@ All commands accept the shared [flags](#flags), e.g.
 | Command | Layer | Description | Exit codes |
 |---------|-------|-------------|------------|
 | `check` | 1 | Quick gate: check free space vs thresholds only. | 0 ok, 1 warn, 2 stop |
-| `pre` | 1 | Capture a baseline of working-directory size, check disk, show carry-over budget. Blocks below the stop threshold. | 0 ok, 1 warn, 2 stop |
-| `post` | 1 | Compare against baseline, flag growth ≥ `--suspiciousMB`, flag large log/data files, show budget, list open processes. | 0 ok, 1 warn/spike/open processes, 2 budget exceeded or disk stop |
+| `pre` | 1 | Start a session: select task type, capture a baseline of working-directory size, check disk, show carry-over budget. Blocks below the stop threshold. | 0 ok, 1 warn, 2 stop |
+| `post` | 1 | Compare against baseline, flag growth ≥ `--suspiciousMB`, flag large log/data files, show budget, list open processes. Warns if no baseline was captured. | 0 ok, 1 warn/spike/open processes/no baseline, 2 budget exceeded or disk stop |
 | `scan` | 1 | One-off listing of top files and large log/data files. | 0 |
 | `record <bytes> <label>` | 2 | Record a write event in the session budget. | 0 ok, 1 invalid usage, 2 budget exceeded |
-| `reset` | 2 | Clear recorded writes for the current task type. | 0 |
+| `reset` | 2 | Clear recorded writes for the working directory (all task types, or one with `--task <name>`). | 0 |
 | `track <id> [label]` | 3 | Register a long-running process when starting it. | 0 |
 | `close <id>` | 3 | Mark a tracked process as stopped. | 0 ok, 1 unknown id |
-| `report` | 4 | Full session audit (console + optional `--out <file>` JSON). | 0 ok, 1 open tracked processes, 2 budget exceeded or disk stop |
+| `report` | 4 | Full session audit (console + optional `--out <file>` JSON). | 0 ok, 1 warn/open tracked processes/export error, 2 budget exceeded or disk stop |
 | `plan` | 5 | Dry-run list of cleanable items with sizes and total reclaimable. | 0 |
 | `clean [--yes]` | 5 | Delete cleanable items. Dry-run by default; `--yes` deletes. | 0 ok, 1 some deletions failed |
 
@@ -175,14 +176,21 @@ Tracks cumulative write volume per session against a task-type budget:
 | `test` | 300 MB | `--task test` |
 | `default` | 500 MB | fallback when no task type matches |
 
+- **Active task:** `--task <name>` sticks for the rest of the session, so an
+  explicit `--task install` on `record` is still seen by `post`/`report` without
+  repeating the flag. `pre` without `--task` starts a fresh session: it ignores any
+  stale active task and infers one from folder markers.
 - **Record writes:** `node scripts/guard.mjs record <bytes> <label>` (e.g.
-  `record 250000000 "npm install"`).
+  `record 250000000 "npm install"`). Cumulative `usedMB` counts every recorded write;
+  the per-event list in `report` keeps the most recent 200 events.
 - **Budget check:** `post` and `report` show `used MB / budget MB`; exceeding the
   budget exits with code `2`.
-- **Override:** `--budgetMB <n>` replaces the per-task budget for that invocation.
+- **Override:** `--budgetMB <n>` replaces the budget for that single invocation only
+  (it is not saved into the session state).
 - **Carry-over:** budget state persists in the OS temp directory across sessions.
-  `pre` displays leftover usage for the same task type and recommends `reset`.
-- **Reset:** `node scripts/guard.mjs reset` clears the counter for the current task.
+  `pre` displays leftover usage for the active task and recommends `reset`.
+- **Reset:** `node scripts/guard.mjs reset` clears every task's recorded writes for
+  the working directory and the active task; `reset --task <name>` clears one task.
 
 ## Process Sentinel
 
@@ -199,8 +207,9 @@ nothing leaks:
 ## Session Auditor
 
 `node scripts/guard.mjs report` prints a complete session audit and is safe to use as
-a final gate (exit `2` if budget exceeded or disk at stop; exit `1` if any tracked
-processes remain open). `--out <file>` also exports the same data as JSON:
+a final gate (exit `2` if budget exceeded or disk at stop; exit `1` if disk is at
+warn, any tracked processes remain open, or `--out` cannot be written). `--out <file>`
+also exports the same data as JSON (parent directory must exist):
 
 ```json
 {
@@ -208,7 +217,7 @@ processes remain open). `--out <file>` also exports the same data as JSON:
   "root": "C:\\Projects\\app",
   "disk": { "freeGB": 106.64, "totalGB": 255.95, "status": "ok" },
   "baseline": { "totalBytes": 47000, "at": "2026-12-19T07:40:00.000Z" },
-  "now": { "totalBytes": 250047000, "fileCount": 1421, "truncated": false },
+  "now": { "totalBytes": 250047000, "fileCount": 1421, "truncated": false, "depthCapped": false },
   "growthBytes": 250000000,
   "writeBudget": {
     "task": "build",
@@ -231,6 +240,9 @@ processes remain open). `--out <file>` also exports the same data as JSON:
 > `largeFiles` only lists `.log`, `.out`, `.nohup`, `.dump`, `.trace`, `.err` files
 > (or files inside `log/` / `logs/` directories) at or above `--bigFileMB`.
 > `topFiles` lists up to 15 largest files found by the scan.
+> `writeBudget.writes` keeps the most recent 200 events; `usedMB` is cumulative and
+> includes evicted events. `now.depthCapped` is `true` when the 40-level directory
+> depth cap was hit.
 
 ## Cleanup Playbook
 
@@ -258,7 +270,7 @@ Cleanable patterns:
 | Code | Meaning |
 |------|---------|
 | `0` | OK |
-| `1` | Warning — large growth, large log/data files, open tracked processes, free space below the warn threshold, or some cleanup deletions failed |
+| `1` | Warning or invalid input — large growth, large log/data files, open tracked processes, free space below the warn threshold, no baseline captured on `post`, failed `report --out` export, possibly-failed cleanup deletions (`clean`), or invalid/missing CLI arguments and working directory |
 | `2` | Block — free space below the stop threshold, or write budget exceeded |
 
 ## Flags
@@ -277,6 +289,12 @@ Cleanable patterns:
 | `--out <path>` | — | Export the `report` JSON to a file. |
 | `--yes` | off | Execute deletions with `clean` (otherwise dry-run). |
 
+Flags are validated before the command runs: unknown flags, invalid numbers
+(`--stopGB abc`, `--maxFiles 0`, `--budgetMB 0`), an unknown `--task`, or a missing
+working directory exit `1` with a single `ERROR:` line on stderr. `--skip` replaces
+the default skip list entirely — include the defaults explicitly if you still want
+them skipped.
+
 ## State Files
 
 All state lives in the OS temp directory (`os.tmpdir()`); nothing is written inside
@@ -285,11 +303,13 @@ your project.
 | File | Scope | Contents |
 |------|-------|----------|
 | `ssd-guard-<hash>.json` | Working directory | Baseline size (`total`, `at`) captured by `pre`. |
-| `ssd-guard-budget-<hash>.json` | Working directory + task type | Write budget (`task`, `budgetMB`, `startedAt`, `writes[]`). |
+| `ssd-guard-budget-<hash>-<task>.json` | Working directory + task | Write budget (`task`, `budgetMB`, `totalBytes`, `startedAt`, `writes[]`). |
 | `ssd-guard-procs-<hash>.json` | Working directory | Tracked open processes (`id`, `label`, `at`). |
+| `ssd-guard-active-<hash>.json` | Working directory | Active task type shared by `record`/`post`/`report`. |
 
-`<hash>` is the first 8 hex characters of the SHA-1 of the working directory path
-(or `ROOT + "::" + task` for the budget file).
+`<hash>` is the first 8 hex characters of the SHA-1 of the resolved working
+directory path. Corrupted or missing state files are treated as empty state and
+never crash the CLI.
 
 ## Repository Structure
 
@@ -299,8 +319,24 @@ ssd-wear-guard/
 ├── checklist.md          # Before / during / after checklist
 ├── scripts/
 │   └── guard.mjs         # Zero-dependency CLI (all 5 layers)
+├── tests/
+│   └── guard.test.mjs    # Zero-dependency test suite (node:test)
 └── README.md             # This file
 ```
+
+## Testing
+
+The repository ships a zero-dependency test suite using Node's built-in test runner
+(not required at runtime and excluded from the Agensi upload zip):
+
+```bash
+node --test tests/
+```
+
+It covers threshold exit codes, CLI validation, baseline/growth checks, the 200-event
+budget accounting, task stickiness, process sentinel, report JSON schema/export
+errors, cleanup dry-run vs `--yes`, unicode/space paths, corrupted state recovery,
+and the directory depth cap.
 
 ## Risks Handled
 
@@ -323,3 +359,6 @@ ssd-wear-guard/
 - Directory scans are capped at `--maxFiles` (default 200,000) to avoid slowing down
   on huge trees; when capped, outputs note `(capped)` / `truncated: true`.
 - Disk thresholds are absolute GB values (`--warnGB`, default 20; `--stopGB`, default 15), not percentages. Set them to match your drive size.
+- Directory traversal is capped at 40 levels deep and 200,000 files by default; when
+  a cap is hit, `pre`/`post`/`scan` print a note and report JSON sets `truncated` /
+  `depthCapped` accordingly. Symlinks are skipped to avoid loops and leaving the root.
